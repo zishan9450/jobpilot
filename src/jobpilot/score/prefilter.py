@@ -1,0 +1,164 @@
+"""Cheap keyword and hashing-embedding gate that runs before any LLM call."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from dataclasses import dataclass, field
+
+from jobpilot.models import JobPosting
+from jobpilot.profile import Profile
+from jobpilot.textutil import phrase_hit, tokens
+
+_YEARS_PLUS = re.compile(r"(?i)(\d+)\s*\+\s*years")
+_YEARS_AT_LEAST = re.compile(r"(?i)(?:at least|minimum(?: of)?|requires?)\s+(\d+)\s+\+?\s*years")
+_YEARS_RANGE = re.compile(r"(?i)(\d+)\s*-\s*\d+\s+years")
+_REQUIREMENT_WINDOW = (
+    "experience",
+    "required",
+    "requirement",
+    "qualification",
+    "you have",
+    "you'll have",
+    "you will have",
+)
+_ONSITE = re.compile(r"(?i)\b(on-?site only|no remote|onsite required|in[- ]office only)\b")
+
+
+@dataclass
+class PrefilterResult:
+    score: float
+    keyword_score: float
+    embedding_score: float
+    label: str
+    reasons: list[str] = field(default_factory=list)
+    dealbreakers: list[str] = field(default_factory=list)
+    matched_skills: list[str] = field(default_factory=list)
+
+
+def hash_embed(text: str, dims: int = 256) -> list[float]:
+    """Signed feature-hash embedding. Deterministic and local, no model download."""
+    vec = [0.0] * dims
+    toks = tokens(text)
+    grams = list(toks)
+    grams.extend(f"{a}_{b}" for a, b in zip(toks, toks[1:], strict=False))
+    for gram in grams:
+        digest = hashlib.blake2s(gram.encode(), digest_size=4).digest()
+        hashed = int.from_bytes(digest, "little")
+        index = hashed % dims
+        sign = 1.0 if (hashed >> 8) & 1 else -1.0
+        vec[index] += sign
+    norm = math.sqrt(sum(value * value for value in vec))
+    if norm == 0:
+        return vec
+    return [value / norm for value in vec]
+
+
+def cosine(left: list[float], right: list[float]) -> float:
+    if not left or not right or len(left) != len(right):
+        return 0.0
+    return max(0.0, min(1.0, sum(a * b for a, b in zip(left, right, strict=True))))
+
+
+def skill_hit(skill: str, haystack: str) -> bool:
+    folded = haystack.casefold()
+    needle = skill.casefold().strip()
+    if not needle:
+        return False
+    compact = re.sub(r"[^a-z0-9+#]", "", needle)
+    if len(compact) <= 3:
+        return re.search(rf"\b{re.escape(needle)}\b", folded) is not None
+    if needle in folded:
+        return True
+    hay_compact = re.sub(r"[^a-z0-9+#]", "", folded)
+    return compact in hay_compact
+
+
+def title_score(target_titles: tuple[str, ...], job_title: str) -> float:
+    job_tokens = set(tokens(job_title))
+    best = 0.0
+    for title in target_titles:
+        wanted = set(tokens(title))
+        if not wanted:
+            continue
+        best = max(best, len(wanted & job_tokens) / len(wanted))
+    return best
+
+
+def years_required(text: str) -> int | None:
+    found: list[int] = []
+    for pattern in (_YEARS_PLUS, _YEARS_AT_LEAST, _YEARS_RANGE):
+        for match in pattern.finditer(text):
+            window = text[max(0, match.start() - 80) : match.end() + 40].casefold()
+            if any(hint in window for hint in _REQUIREMENT_WINDOW):
+                found.append(int(match.group(1)))
+    return max(found) if found else None
+
+
+def prefilter(profile: Profile, job: JobPosting, *, threshold: float) -> PrefilterResult:
+    blob = f"{job.title}\n{job.location}\n{job.description}"
+    reasons: list[str] = []
+    dealbreakers: list[str] = []
+    for phrase in profile.preferences.dealbreakers:
+        if phrase_hit(phrase, blob):
+            dealbreakers.append(phrase)
+
+    needed = years_required(blob)
+    limit = profile.preferences.max_years_required
+    if needed is not None and limit is not None and needed >= limit:
+        dealbreakers.append(f"requires {needed}+ years (limit is under {limit})")
+
+    matched = [skill for skill in profile.skills if skill_hit(skill, blob)]
+    skill_recall = len(matched) / len(profile.skills) if profile.skills else 0.0
+    titles = title_score(profile.preferences.target_titles, job.title)
+    keyword = 0.65 * skill_recall + 0.35 * titles
+    embedding = cosine(hash_embed(profile_text(profile)), hash_embed(blob))
+    score = 0.8 * keyword + 0.2 * embedding
+
+    if matched:
+        reasons.append("skills: " + ", ".join(matched))
+    if titles >= 0.6:
+        reasons.append(f"title overlap {titles:.2f}")
+    location_bonus = False
+    location_blob = f"{job.location} {job.title}".casefold()
+    for place in profile.preferences.locations:
+        if place.casefold() in location_blob:
+            location_bonus = True
+            break
+    if location_bonus and not dealbreakers:
+        score = min(1.0, score + 0.05)
+        reasons.append("location matches a preference")
+    if (
+        profile.preferences.remote is True
+        and _ONSITE.search(blob)
+        and not location_bonus
+        and not dealbreakers
+    ):
+        score *= 0.85
+        reasons.append("on-site wording, remote preferred")
+
+    score = max(0.0, min(1.0, score))
+    if dealbreakers:
+        reasons.append("dealbreaker: " + "; ".join(dealbreakers))
+        return PrefilterResult(0.0, keyword, embedding, "reject", reasons, dealbreakers, matched)
+    if score >= 0.55:
+        label = "strong"
+    elif score >= 0.35:
+        label = "partial"
+    elif score >= threshold:
+        label = "weak"
+    else:
+        label = "filtered"
+        reasons.append(f"below prefilter threshold {threshold:.2f}")
+    return PrefilterResult(score, keyword, embedding, label, reasons, [], matched)
+
+
+def profile_text(profile: Profile) -> str:
+    lines = [profile.headline, " ".join(profile.skills), " ".join(profile.preferences.target_titles)]
+    for role in profile.experience:
+        lines.append(f"{role.title} {role.company}")
+        lines.extend(bullet.text for bullet in role.bullets)
+    for project in profile.projects:
+        lines.append(f"{project.name} {project.description}")
+    return "\n".join(lines)

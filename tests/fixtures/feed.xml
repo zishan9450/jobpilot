@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<rss version="2.0">
+  <channel>
+    <title>Example feed</title>
+    <item>
+      <title>Example Labs: Data Engineer</title>
+      <link>https://example.com/jobs/1</link>
+      <description><![CDATA[<p>Python and SQL</p>]]></description>
+      <pubDate>Mon, 02 Mar 2026 10:00:00 GMT</pubDate>
+      <guid>example-1</guid>
+    </item>
+  </channel>
+</rss>

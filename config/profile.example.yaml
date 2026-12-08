@@ -1,0 +1,108 @@
+# Locked biographical profile. Tailored resumes may only use facts that appear
+# here. Placeholder data for a fictional candidate — replace it with your own.
+# Do not invent metrics in this file that you cannot point at in a real review.
+
+person:
+  name: Avery Shah
+  email: avery.shah@example.com
+  phone: "+91-00000-00000"
+  location: Bengaluru, India
+  links:
+    github: https://github.com/example-avery
+    linkedin: https://www.linkedin.com/in/example-avery
+    website: https://example.com
+
+headline: Data engineer
+
+skills:
+  - Python
+  - SQL
+  - PySpark
+  - TypeScript
+  - dbt
+  - Airflow
+  - BigQuery
+  - Spark
+
+experience:
+  - company: Northwind Analytics
+    title: Data Engineer
+    start: "2022-06"
+    end: present
+    location: Bengaluru, India
+    bullets:
+      - id: nw-etl
+        text: Cut nightly ETL from 4 hours to 45 minutes for the analytics warehouse.
+        metrics:
+          - value: 4
+            unit: hours
+          - value: 45
+            unit: minutes
+      - id: nw-spark
+        text: Ran a PySpark job over 12 TB per day of event data.
+        metrics:
+          - value: 12
+            unit: TB
+      - id: nw-dbt
+        text: Added a SQL test suite of 86 checks in dbt.
+        metrics:
+          - value: 86
+            unit: checks
+  - company: Harbor Retail
+    title: Analytics Engineer
+    start: "2020-07"
+    end: "2022-05"
+    location: Pune, India
+    bullets:
+      - id: hr-sql
+        text: Modeled retail sales in SQL for 3 regional store groups.
+        metrics:
+          - value: 3
+            unit: store groups
+
+projects:
+  - name: Lakehouse cost monitor
+    description: Tracked analytics warehouse spend for the data team.
+    bullets:
+      - id: proj-spend
+        text: Brought monthly warehouse spend from 8 lakh to 5 lakh INR.
+        metrics:
+          - value: 8
+            unit: lakh
+          - value: 5
+            unit: lakh
+  - name: Event schema registry
+    description: Versioned JSON schemas for 14 event types.
+    bullets:
+      - id: proj-schema
+        text: Published schemas for 14 event types used by the ingestion jobs.
+        metrics:
+          - value: 14
+            unit: event types
+
+education:
+  - school: Example Institute of Technology
+    degree: B.Tech, Computer Science
+    end: "2020-06"
+
+preferences:
+  locations:
+    - India
+    - Bengaluru
+    - Remote
+  remote: true
+  seniority:
+    - mid
+    - senior
+  target_titles:
+    - Data Engineer
+    - Analytics Engineer
+    - Data Platform Engineer
+  # Substring-style phrases. "4+ years" is handled by max_years_required.
+  dealbreakers:
+    - night shift
+    - graveyard shift
+    - rotating shift
+  # A posting that requires this many years, or more, is rejected before the LLM.
+  max_years_required: 4
+  min_score: 0.28

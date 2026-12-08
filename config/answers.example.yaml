@@ -1,0 +1,19 @@
+# Screening answers. Unknown questions are queued instead of invented.
+# Placeholder answers for the fictional profile in profile.example.yaml.
+
+answers:
+  - question: Are you authorized to work in India?
+    answer: Yes. I am an Indian citizen and do not need sponsorship.
+    tags: [work-auth]
+  - question: What is your notice period?
+    answer: 30 days
+    tags: [logistics]
+  - question: How many years of experience do you have with Python?
+    answer: Python has been my primary language since 2020.
+    tags: [skills]
+  - question: Are you willing to work night shifts?
+    answer: No.
+    tags: [logistics]
+  - question: What are your salary expectations?
+    answer: Happy to discuss against the range posted for the role.
+    tags: [compensation]

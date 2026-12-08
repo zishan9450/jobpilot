@@ -1,0 +1,78 @@
+# Jobpilot config. Paths are relative to the working directory.
+# Copy this file to config/jobpilot.yaml or run commands from a fresh clone:
+# the loader falls back to this example when config/jobpilot.yaml is absent.
+
+profile: config/profile.example.yaml
+answers: config/answers.example.yaml
+database: data/jobpilot.db
+
+discover:
+  delay_seconds: 0.4
+  companies:
+    - name: Databricks
+      ats: greenhouse
+      board: databricks
+    - name: Wealthfront
+      ats: lever
+      board: wealthfront
+    - name: Notion
+      ats: ashby
+      board: notion
+  feeds:
+    - name: We Work Remotely programming
+      type: rss
+      url: https://weworkremotely.com/categories/remote-programming-jobs.rss
+      enabled: false
+      title_company_split: true
+    - name: Remotive software
+      type: json
+      url: https://remotive.com/api/remote-jobs?category=software-dev
+      enabled: false
+      items_path: jobs
+      id_field: id
+      title_field: title
+      company_field: company_name
+      url_field: url
+      description_field: description
+      location_field: candidate_required_location
+      date_field: publication_date
+
+score:
+  # Keyword/embedding gate. Postings under this score are not sent to an LLM.
+  prefilter_threshold: 0.18
+  shortlist: 20
+  # openai, gemini, ollama, or none.
+  provider: none
+
+llm:
+  openai:
+    base_url_env: OPENAI_BASE_URL
+    api_key_env: OPENAI_API_KEY
+    model_env: OPENAI_MODEL
+    model: gpt-4o-mini
+    json_mode: true
+  gemini:
+    api_key_env: GEMINI_API_KEY
+    model_env: GEMINI_MODEL
+    model: gemini-2.5-flash
+    json_mode: true
+  ollama:
+    base_url_env: OLLAMA_BASE_URL
+    model_env: OLLAMA_MODEL
+    base_url: http://127.0.0.1:11434
+    model: llama3.2
+    json_mode: true
+
+apply:
+  # dry-run stops before submit. submit also requires --confirm SUBMIT.
+  mode: dry-run
+  max_per_run: 5
+  delay_seconds: 2
+  storage_state_dir: data/sessions
+  timeout_ms: 30000
+
+track:
+  report: data/report.html
+
+tailor:
+  output_dir: data/tailored

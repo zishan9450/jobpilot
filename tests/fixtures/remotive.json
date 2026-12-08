@@ -1,0 +1,13 @@
+{
+  "jobs": [
+    {
+      "id": 55,
+      "title": "Data Engineer",
+      "company_name": "Remotive Example",
+      "url": "https://example.com/remotive/55",
+      "description": "<p>Remote Python and SQL.</p>",
+      "candidate_required_location": "India",
+      "publication_date": "2026-04-01T00:00:00Z"
+    }
+  ]
+}
