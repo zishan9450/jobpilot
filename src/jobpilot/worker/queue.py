@@ -1,0 +1,94 @@
+"""Postgres queue. Claim with SKIP LOCKED so more than one worker is safe."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from jobpilot.worker.log import log_event
+from jobpilot.worker.pipeline import (
+    prepare_application,
+    provider_for,
+    refresh_user,
+    revalidate,
+    run_apply,
+    run_discover,
+    run_extract,
+)
+from jobpilot.worker.settings import WorkerSettings
+from jobpilot.worker.store import Store
+
+
+def _hour() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%d%H")
+
+
+def _day() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%d")
+
+
+def dispatch(store: Store, settings: WorkerSettings, row: dict) -> None:
+    kind = row["kind"]
+    user_id = str(row["user_id"]) if row["user_id"] else None
+    payload = row["payload"] if isinstance(row["payload"], dict) else {}
+    store.actor()
+    if kind == "discover":
+        run_discover(store, settings)
+        if user_id is None:
+            for ready in store.ready_users():
+                store.enqueue("refresh", ready, {}, f"refresh:{ready}:{_day()}")
+        return
+    if user_id is None:
+        raise RuntimeError(f"{kind} requires a user")
+    if kind == "refresh":
+        refresh_user(store, user_id, settings)
+        return
+    if kind == "extract_resume":
+        resume_id = str(payload.get("resume_id") or "")
+        if not resume_id:
+            raise RuntimeError("resume_id is required")
+        run_extract(store, user_id, resume_id, settings)
+        return
+    if kind == "prepare_application":
+        job_id = str(payload.get("job_id") or "")
+        job = store.get_job(job_id)
+        if job is None:
+            raise RuntimeError("job not found")
+        provider, source = provider_for(store, user_id, settings)
+        prepare_application(store, user_id, job, settings, provider=provider, source=source)
+        return
+    if kind == "apply":
+        application_id = str(payload.get("application_id") or "")
+        mode = str(payload.get("mode") or "dry-run")
+        run_apply(store, user_id, application_id, settings, mode=mode)
+        return
+    if kind == "revalidate_application":
+        application_id = str(payload.get("application_id") or "")
+        revalidate(store, user_id, application_id)
+        return
+    raise RuntimeError(f"unknown work kind {kind}")
+
+
+def process_available(store: Store, settings: WorkerSettings, worker_id: str = "worker") -> bool:
+    """Claim and run one job. Returns False when the queue is empty."""
+    store.enqueue("discover", None, {}, f"discover:{_hour()}")
+    row = store.claim(worker_id)
+    if row is None:
+        store.conn.commit()
+        return False
+    store.conn.commit()
+    try:
+        dispatch(store, settings, row)
+        store.complete(str(row["id"]))
+        store.conn.commit()
+        log_event("queue.done", kind=row["kind"], job_id=str(row["id"]))
+    except Exception as exc:
+        store.conn.rollback()
+        store.fail(
+            str(row["id"]),
+            f"{type(exc).__name__}: {exc}",
+            int(row["attempts"]),
+            int(row["max_attempts"]),
+        )
+        store.conn.commit()
+        log_event("queue.failed", kind=row["kind"], job_id=str(row["id"]), error=type(exc).__name__)
+    return True

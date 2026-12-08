@@ -27,6 +27,15 @@ dependencies = [
 apply = ["playwright>=1.49"]
 dashboard = ["streamlit>=1.40"]
 dev = ["pytest>=8.0", "ruff>=0.6"]
+worker = [
+  "fastapi>=0.115",
+  "uvicorn>=0.32",
+  "psycopg[binary]>=3.2",
+  "pydantic>=2.9",
+  "cryptography>=43",
+  "pypdf>=5.1",
+  "PyJWT>=2.10",
+]
 
 [project.urls]
 Homepage = "https://github.com/zishan9450/jobpilot"
@@ -46,6 +55,7 @@ where = ["src"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-q"
+markers = ["rls: needs Postgres with the Jobpilot migrations applied"]
 
 [tool.ruff]
 line-length = 120

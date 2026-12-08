@@ -24,6 +24,10 @@ _REQUIREMENT_WINDOW = (
     "you will have",
 )
 _ONSITE = re.compile(r"(?i)\b(on-?site only|no remote|onsite required|in[- ]office only)\b")
+_SALARY = re.compile(
+    r"(?i)(?:salary|compensation|pay range|base pay|base salary)[^\n$]{0,48}"
+    r"\$?\s*(\d{2,3})(?:,(\d{3}))?\s*(k)?"
+)
 
 
 @dataclass
@@ -96,10 +100,35 @@ def years_required(text: str) -> int | None:
     return max(found) if found else None
 
 
+def _company_eq(left: str, right: str) -> bool:
+    return left.casefold().strip() == right.casefold().strip()
+
+
+def _salary_ceiling(text: str) -> int | None:
+    """Highest explicitly labeled salary in the posting, if one is stated."""
+    found: list[int] = []
+    for match in _SALARY.finditer(text):
+        number = int(match.group(1) + (match.group(2) or ""))
+        if match.group(3):
+            number *= 1000
+        elif number < 1000:
+            number *= 1000
+        found.append(number)
+    return max(found) if found else None
+
+
 def prefilter(profile: Profile, job: JobPosting, *, threshold: float) -> PrefilterResult:
     blob = f"{job.title}\n{job.location}\n{job.description}"
     reasons: list[str] = []
     dealbreakers: list[str] = []
+    for company in profile.preferences.exclude_companies:
+        if _company_eq(company, job.company):
+            dealbreakers.append(f"excluded company {job.company}")
+    floor = profile.preferences.salary_floor
+    if floor is not None:
+        ceiling = _salary_ceiling(blob)
+        if ceiling is not None and ceiling < floor:
+            dealbreakers.append(f"stated salary {ceiling} is below the floor of {floor}")
     for phrase in profile.preferences.dealbreakers:
         if phrase_hit(phrase, blob):
             dealbreakers.append(phrase)
@@ -129,6 +158,10 @@ def prefilter(profile: Profile, job: JobPosting, *, threshold: float) -> Prefilt
     if location_bonus and not dealbreakers:
         score = min(1.0, score + 0.05)
         reasons.append("location matches a preference")
+    if any(_company_eq(company, job.company) for company in profile.preferences.include_companies):
+        if not dealbreakers:
+            score = min(1.0, score + 0.05)
+            reasons.append("company is on the include list")
     if (
         profile.preferences.remote is True
         and _ONSITE.search(blob)
