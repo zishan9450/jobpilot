@@ -1,0 +1,24 @@
+{
+  "jobs": [
+    {
+      "id": 101,
+      "title": "Data Engineer",
+      "absolute_url": "https://boards.greenhouse.io/example/jobs/101",
+      "location": {"name": "Bengaluru, India"},
+      "content": "<p>Build pipelines with Python, SQL, and PySpark. 2+ years of experience required.</p>",
+      "departments": [{"name": "Data"}],
+      "first_published": "2026-01-15T00:00:00Z",
+      "company_name": "Example Co"
+    },
+    {
+      "id": 102,
+      "title": "Support Associate",
+      "absolute_url": "https://boards.greenhouse.io/example/jobs/102",
+      "location": {"name": "Remote"},
+      "content": "<p>Night shifts required. 5+ years of experience in a call centre.</p>",
+      "departments": [{"name": "Support"}],
+      "first_published": "2026-02-01T00:00:00Z",
+      "company_name": "Example Co"
+    }
+  ]
+}
