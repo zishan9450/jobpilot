@@ -115,18 +115,23 @@ export function ApplicationReview({
       </div>
       <div>
         <p className="text-sm font-medium">Answers</p>
-        <ul className="mt-2 space-y-1 text-sm">
+        <ul className="mt-2 divide-y divide-border rounded-lg border border-border bg-card text-sm">
           {(application.review?.fields ?? [])
             .filter((field) => field.action === "fill" || field.action === "queue")
             .map((field, index) => (
-              <li key={index}>
-                <span className="text-muted-foreground">{field.label}: </span>
-                {field.value || "Needs an answer"}
+              <li key={index} className="px-3 py-2">
+                <span className="block text-muted-foreground">{field.label}</span>
+                <span>{field.value || "Needs an answer"}</span>
               </li>
             ))}
-          {(application.review?.unknown_questions ?? []).map((question) => (
-            <li key={question}>Unanswered: {question}</li>
-          ))}
+          {(application.review?.unknown_questions ?? [])
+            .filter((question) => !(application.review?.fields ?? []).some((field) => field.label === question))
+            .map((question) => (
+              <li key={question} className="px-3 py-2">
+                <span className="block text-muted-foreground">{question}</span>
+                <span>Needs an answer</span>
+              </li>
+            ))}
         </ul>
       </div>
       <div>

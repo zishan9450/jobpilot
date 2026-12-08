@@ -22,3 +22,5 @@ node_modules/
 *.tsbuildinfo
 apps/web/.env.local
 .supabase/
+supabase/.temp/
+supabase/.branches/

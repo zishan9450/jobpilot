@@ -77,7 +77,7 @@ export function TrackerBoard({ userId, cards }: { userId: string; cards: Tracker
         <Input className="sm:col-span-4" placeholder="Notes" value={notes} onChange={(event) => setNotes(event.target.value)} />
       </form>
       {error ? <p className="text-sm text-destructive">{error}</p> : null}
-      <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-4">
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         {TRACKER_STATUSES.map((status) => (
           <section key={status} className="rounded-lg border border-border bg-secondary/40 p-3">
             <h2 className="text-sm font-medium">{STATUS_LABEL[status]}</h2>
@@ -105,6 +105,9 @@ export function TrackerBoard({ userId, cards }: { userId: string; cards: Tracker
                       value={card.status}
                       onChange={(event) => void move(card.id, event.target.value, card.notes)}
                     >
+                      {(USER_MOVES as readonly string[]).includes(card.status) ? null : (
+                        <option value={card.status}>{STATUS_LABEL[card.status] ?? card.status}</option>
+                      )}
                       {USER_MOVES.map((option) => (
                         <option key={option} value={option}>
                           {STATUS_LABEL[option]}

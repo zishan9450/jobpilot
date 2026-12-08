@@ -366,7 +366,7 @@ export function OnboardingWizard({
           </div>
           <div>
             <Label>Dealbreakers</Label>
-            <Input value={dealbreakers} onChange={(event) => setDealbreakers(event.target.value)} placeholder="night shift, clearance" />
+            <Input value={dealbreakers} onChange={(event) => setDealbreakers(event.target.value)} placeholder="comma separated" />
           </div>
           <div>
             <Label>Companies to skip</Label>

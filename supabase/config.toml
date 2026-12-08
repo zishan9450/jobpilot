@@ -19,6 +19,14 @@ enabled = false
 [realtime]
 enabled = true
 
+# Phase 1 does not use Edge Functions. Leaving the runtime on makes `supabase start`
+# wait on a Deno service that is unnecessary for the app.
+[edge_runtime]
+enabled = false
+
+[analytics]
+enabled = false
+
 [studio]
 enabled = true
 port = 54323
