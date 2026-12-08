@@ -1,6 +1,52 @@
 # Jobpilot
 
-Self-hosted job search for one person. It collects public postings, ranks them against a locked profile, writes a resume that is not allowed to invent facts, and fills Greenhouse, Lever, and Ashby forms in dry-run until you explicitly confirm a submit.
+A multi-tenant job search. People sign up, lock the facts on their resume, and Jobpilot finds public roles, writes a tailored application that is not allowed to invent facts, and applies only after they approve it. Each account has its own profile, tracker, answer bank, and settings. The same Python engine still runs as a single-user CLI for self-hosters.
+
+The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). What comes next is in [docs/ROADMAP.md](docs/ROADMAP.md). Deploy steps and every environment variable are in [docs/DEPLOY.md](docs/DEPLOY.md).
+
+## Web quickstart
+
+Requires Docker, Node 20+, and the [Supabase CLI](https://supabase.com/docs/guides/cli).
+
+```bash
+cp .env.example .env
+cp apps/web/.env.example apps/web/.env.local
+npx supabase start
+npx supabase status
+```
+
+Put the API URL, anon key, service role key, and JWT secret into `.env` and `apps/web/.env.local`. Generate `APP_ENCRYPTION_KEY` and `WORKER_TOKEN` as described in `.env.example`. `OPENAI_API_KEY` is optional; without it, scoring and tailoring stay on the local pre-filter and the locked template.
+
+```bash
+docker compose up --build
+```
+
+Open http://localhost:3000, sign in with an email, and read the magic link at http://localhost:54324. Upload a resume, correct the extracted facts, set preferences, and run **Find jobs now**. The seeded sources are the public Databricks (Greenhouse), Wealthfront (Lever), and Notion (Ashby) boards. Approve a prepared application to see a dry-run. Nothing is submitted. A second account cannot see the first account's rows; `pytest tests/rls` checks that.
+
+Without Docker, after `supabase start`:
+
+```bash
+pip install -e ".[worker]"
+uvicorn jobpilot.worker.app:app --port 8000
+npm --prefix apps/web install
+npm --prefix apps/web run dev
+```
+
+| Variable | Who needs it |
+| --- | --- |
+| `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Web |
+| `WORKER_URL` | Web server, only for bring-your-own OpenAI keys |
+| `DATABASE_URL` | Worker. Database owner URL. Never expose it to the browser |
+| `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | Worker, to read private resumes |
+| `SUPABASE_JWT_SECRET` | Worker, to verify the user token on key storage |
+| `APP_ENCRYPTION_KEY` | Worker, Fernet key for optional user API keys |
+| `OPENAI_API_KEY` | Worker or CLI. Platform key. Empty is allowed |
+| `WORKER_TOKEN` | Operator calls to `POST /v1/run` |
+| `RESEND_API_KEY`, `RESEND_FROM` | Optional email |
+
+## CLI
+
+The CLI is still a self-hosted search for one person. It collects public postings, ranks them against a locked profile, writes a resume that is not allowed to invent facts, and fills Greenhouse, Lever, and Ashby forms in dry-run until you explicitly confirm a submit.
 
 The working name is **Jobpilot**. **Keel** is the shorter alternative if you want the name to point at the fact lock: the YAML profile is what keeps a tailored resume upright.
 

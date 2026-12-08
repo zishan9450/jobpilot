@@ -1,0 +1,632 @@
+"""Postgres access for the worker. The connection bypasses RLS."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Json
+
+from jobpilot.models import JobPosting
+from jobpilot.profile import Profile, profile_from_mapping
+from jobpilot.score.prefilter import hash_embed
+from jobpilot.textutil import content_hash
+
+EMBED_DIMS = 256
+
+
+def connect(database_url: str) -> psycopg.Connection:
+    return psycopg.connect(database_url, row_factory=dict_row)
+
+
+def vector_literal(values: list[float]) -> str:
+    return "[" + ",".join(f"{value:.6f}" for value in values) + "]"
+
+
+class Store:
+    def __init__(self, conn: psycopg.Connection) -> None:
+        self.conn = conn
+
+    def actor(self) -> None:
+        self.conn.execute("select set_config('jobpilot.actor', 'worker', true)")
+
+    def upsert_job(self, job: JobPosting) -> str:
+        digest = content_hash(job.company, job.title, job.location)
+        other = self.conn.execute(
+            "select id from jobs where content_hash = %s and id <> %s",
+            (digest, job.id),
+        ).fetchone()
+        if other is not None:
+            return "duplicate"
+        existing = self.conn.execute("select id from jobs where id = %s", (job.id,)).fetchone()
+        blob = f"{job.title}\n{job.location}\n{job.description}"
+        embedding = vector_literal(hash_embed(blob, EMBED_DIMS))
+        description = job.description[:50000]
+        self.conn.execute(
+            """
+            insert into jobs (
+              id, source, external_id, company, board, title, location, is_remote,
+              url, description, department, posted_at, content_hash, raw, embedding, discovered_at
+            ) values (
+              %s, %s, %s, %s, %s, %s, %s, %s,
+              %s, %s, %s, %s, %s, %s, %s::vector, now()
+            )
+            on conflict (id) do update set
+              title = excluded.title,
+              location = excluded.location,
+              is_remote = excluded.is_remote,
+              url = excluded.url,
+              description = excluded.description,
+              department = excluded.department,
+              posted_at = excluded.posted_at,
+              content_hash = excluded.content_hash,
+              raw = excluded.raw,
+              embedding = excluded.embedding
+            """,
+            (
+                job.id,
+                job.source,
+                job.external_id,
+                job.company,
+                job.board,
+                job.title,
+                job.location,
+                job.remote,
+                job.url,
+                description,
+                job.department,
+                job.posted_at,
+                digest,
+                Json({} if len(json.dumps(job.raw, default=str)) > 80000 else job.raw),
+                embedding,
+            ),
+        )
+        return "updated" if existing else "inserted"
+
+    def list_sources(self) -> list[dict[str, Any]]:
+        return list(
+            self.conn.execute(
+                "select name, kind, board, url, enabled from job_sources where enabled order by name"
+            ).fetchall()
+        )
+
+    def load_profile(self, user_id: str) -> Profile | None:
+        row = self.conn.execute(
+            """
+            select
+              p.full_name, p.email, p.phone, p.location, p.headline, p.links, p.notify_email,
+              f.skills, f.experience, f.projects, f.education, f.locked,
+              pref.titles, pref.locations, pref.remote, pref.salary_floor, pref.salary_currency,
+              pref.seniority, pref.dealbreakers, pref.include_companies, pref.exclude_companies,
+              pref.daily_application_cap, pref.auto_apply, pref.max_years_required, pref.min_score
+            from profiles p
+            left join lateral (
+              select * from profile_facts
+              where user_id = p.user_id and locked
+              order by locked_at desc nulls last
+              limit 1
+            ) f on true
+            left join preferences pref on pref.user_id = p.user_id
+            where p.user_id = %s
+            """,
+            (user_id,),
+        ).fetchone()
+        if row is None or not row["locked"]:
+            return None
+        data = {
+            "person": {
+                "name": row["full_name"],
+                "email": row["email"],
+                "phone": row["phone"],
+                "location": row["location"],
+                "links": row["links"] or {},
+            },
+            "headline": row["headline"] or "",
+            "skills": list(row["skills"] or []),
+            "experience": row["experience"] or [],
+            "projects": row["projects"] or [],
+            "education": row["education"] or [],
+            "preferences": {
+                "titles": list(row["titles"] or []),
+                "locations": list(row["locations"] or []),
+                "remote": row["remote"],
+                "salary_floor": row["salary_floor"],
+                "salary_currency": row["salary_currency"],
+                "seniority": list(row["seniority"] or []),
+                "dealbreakers": list(row["dealbreakers"] or []),
+                "include_companies": list(row["include_companies"] or []),
+                "exclude_companies": list(row["exclude_companies"] or []),
+                "daily_application_cap": row["daily_application_cap"],
+                "auto_apply": row["auto_apply"],
+                "max_years_required": row["max_years_required"],
+                "min_score": float(row["min_score"]) if row["min_score"] is not None else 0.28,
+            },
+        }
+        return profile_from_mapping(data, source_path=f"user:{user_id}")
+
+    def profile_contact(self, user_id: str) -> dict[str, Any] | None:
+        return self.conn.execute(
+            "select email, full_name, notify_email, onboarding_step from profiles where user_id = %s",
+            (user_id,),
+        ).fetchone()
+
+    def save_profile_embedding(self, user_id: str, values: list[float]) -> None:
+        self.conn.execute(
+            """
+            update profile_facts
+            set embedding = %s::vector
+            where user_id = %s and locked
+            """,
+            (vector_literal(values), user_id),
+        )
+
+    def shortlist_jobs(self, user_id: str, embedding: list[float], limit: int) -> list[JobPosting]:
+        rows = self.conn.execute(
+            """
+            with shortlist as (
+              (
+                select id from jobs
+                where embedding is not null
+                order by embedding <=> %s::vector
+                limit %s
+              )
+              union
+              (
+                select id from jobs
+                order by discovered_at desc
+                limit %s
+              )
+            )
+            select jobs.* from jobs
+            join shortlist on shortlist.id = jobs.id
+            where not exists (
+              select 1 from user_job_matches m
+              where m.user_id = %s and m.job_id = jobs.id
+            )
+            """,
+            (vector_literal(embedding), limit, limit, user_id),
+        ).fetchall()
+        return [_job(row) for row in rows]
+
+    def upsert_match(self, user_id: str, record: Any) -> None:
+        self.conn.execute(
+            """
+            insert into user_job_matches (
+              user_id, job_id, prefilter_score, embedding_score, llm_score, final_score,
+              label, reasons, dealbreakers, matched_skills, model, llm_error, status, scored_at
+            ) values (
+              %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'matched', now()
+            )
+            on conflict (user_id, job_id) do update set
+              prefilter_score = excluded.prefilter_score,
+              embedding_score = excluded.embedding_score,
+              llm_score = excluded.llm_score,
+              final_score = excluded.final_score,
+              label = excluded.label,
+              reasons = excluded.reasons,
+              dealbreakers = excluded.dealbreakers,
+              matched_skills = excluded.matched_skills,
+              model = excluded.model,
+              llm_error = excluded.llm_error,
+              scored_at = now()
+            where user_job_matches.status <> 'dismissed'
+            """,
+            (
+                user_id,
+                record.job_id,
+                record.prefilter_score,
+                record.embedding_score,
+                record.llm_score,
+                record.final_score,
+                record.label,
+                Json(record.reasons),
+                Json(record.dealbreakers),
+                Json(record.matched_skills),
+                record.model,
+                record.llm_error,
+            ),
+        )
+
+    def matches_to_prepare(self, user_id: str, min_score: float, limit: int) -> list[JobPosting]:
+        rows = self.conn.execute(
+            """
+            select jobs.*
+            from user_job_matches m
+            join jobs on jobs.id = m.job_id
+            where m.user_id = %s
+              and m.status = 'matched'
+              and m.label not in ('reject', 'filtered')
+              and m.final_score >= %s
+              and not exists (
+                select 1 from applications a
+                where a.user_id = m.user_id and a.job_id = m.job_id
+              )
+            order by m.final_score desc, jobs.discovered_at desc
+            limit %s
+            """,
+            (user_id, min_score, limit),
+        ).fetchall()
+        return [_job(row) for row in rows]
+
+    def get_job(self, job_id: str) -> JobPosting | None:
+        row = self.conn.execute("select * from jobs where id = %s", (job_id,)).fetchone()
+        return _job(row) if row else None
+
+    def answers(self, user_id: str) -> list[tuple[str, str, list[str]]]:
+        rows = self.conn.execute(
+            "select question, answer, tags from answer_bank where user_id = %s order by updated_at",
+            (user_id,),
+        ).fetchall()
+        return [(row["question"], row["answer"], list(row["tags"] or [])) for row in rows]
+
+    def queue_question(self, user_id: str, job_id: str, application_id: str, question: str, normalized: str) -> None:
+        self.conn.execute(
+            """
+            insert into pending_questions (user_id, application_id, job_id, question, normalized, status)
+            values (%s, %s, %s, %s, %s, 'pending')
+            on conflict (user_id, job_id, normalized) do nothing
+            """,
+            (user_id, application_id, job_id, question, normalized),
+        )
+
+    def save_application(
+        self,
+        user_id: str,
+        job: JobPosting,
+        *,
+        status: str,
+        ats: str,
+        notes: str,
+        resume_md: str,
+        cover_note: str,
+        summary: str,
+        validation_ok: bool,
+        violations: list[dict[str, str]],
+        rejected_drafts: list[dict[str, Any]],
+        used_fallback: bool,
+        bullet_ids: list[str],
+        review: dict[str, Any],
+    ) -> str:
+        self.actor()
+        row = self.conn.execute(
+            """
+            insert into applications (
+              user_id, job_id, company, title, url, status, ats, notes,
+              resume_md, cover_note, summary, validation_ok, violations, rejected_drafts,
+              used_fallback, bullet_ids, review, source
+            ) values (
+              %s, %s, %s, %s, %s, %s, %s, %s,
+              %s, %s, %s, %s, %s, %s,
+              %s, %s, %s, 'pipeline'
+            )
+            on conflict (user_id, job_id) do update set
+              company = excluded.company,
+              title = excluded.title,
+              url = excluded.url,
+              status = excluded.status,
+              ats = excluded.ats,
+              notes = excluded.notes,
+              resume_md = excluded.resume_md,
+              cover_note = excluded.cover_note,
+              summary = excluded.summary,
+              validation_ok = excluded.validation_ok,
+              violations = excluded.violations,
+              rejected_drafts = excluded.rejected_drafts,
+              used_fallback = excluded.used_fallback,
+              bullet_ids = excluded.bullet_ids,
+              review = excluded.review
+            where applications.status in ('matched', 'prepared')
+            returning id
+            """,
+            (
+                user_id,
+                job.id,
+                job.company,
+                job.title,
+                job.url,
+                status,
+                ats,
+                notes,
+                resume_md,
+                cover_note,
+                summary,
+                validation_ok,
+                Json(violations),
+                Json(rejected_drafts),
+                used_fallback,
+                Json(bullet_ids),
+                Json(review),
+            ),
+        ).fetchone()
+        if row is None:
+            current = self.conn.execute(
+                "select id from applications where user_id = %s and job_id = %s",
+                (user_id, job.id),
+            ).fetchone()
+            if current is None:
+                raise RuntimeError("application was not saved")
+            return str(current["id"])
+        return str(row["id"])
+
+    def get_application(self, user_id: str, application_id: str) -> dict[str, Any] | None:
+        return self.conn.execute(
+            "select * from applications where user_id = %s and id = %s",
+            (user_id, application_id),
+        ).fetchone()
+
+    def record_apply(
+        self,
+        user_id: str,
+        application_id: str,
+        *,
+        status: str,
+        ats: str,
+        notes: str,
+        review: dict[str, Any],
+        result: dict[str, Any],
+        submitted: bool,
+    ) -> None:
+        self.actor()
+        self.conn.execute(
+            """
+            update applications set
+              status = %s,
+              ats = %s,
+              notes = %s,
+              review = %s,
+              apply_result = %s,
+              submitted_at = case when %s then now() else submitted_at end
+            where user_id = %s and id = %s
+            """,
+            (status, ats, notes, Json(review), Json(result), submitted, user_id, application_id),
+        )
+
+    def save_facts(
+        self,
+        user_id: str,
+        resume_id: str,
+        facts: dict[str, Any],
+        source_text: str,
+        status: str,
+        error: str | None,
+    ) -> None:
+        self.conn.execute(
+            "delete from profile_facts where user_id = %s and resume_id = %s and not locked",
+            (user_id, resume_id),
+        )
+        self.conn.execute(
+            """
+            insert into profile_facts (
+              user_id, resume_id, skills, experience, projects, education,
+              extraction_status, extraction_error, source_text, locked
+            ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, false)
+            """,
+            (
+                user_id,
+                resume_id,
+                facts.get("skills") or [],
+                Json(facts.get("experience") or []),
+                Json(facts.get("projects") or []),
+                Json(facts.get("education") or []),
+                status,
+                error,
+                source_text[:200000],
+            ),
+        )
+        self.conn.execute(
+            "update profiles set onboarding_step = 'facts' where user_id = %s and onboarding_step = 'resume'",
+            (user_id,),
+        )
+
+    def resume_row(self, user_id: str, resume_id: str) -> dict[str, Any] | None:
+        return self.conn.execute(
+            "select * from resumes where user_id = %s and id = %s",
+            (user_id, resume_id),
+        ).fetchone()
+
+    def mark_resume_text(self, resume_id: str, text: str) -> None:
+        self.conn.execute(
+            "update resumes set extracted_text = %s where id = %s",
+            (text[:200000], resume_id),
+        )
+
+    def usage(self, user_id: str) -> tuple[int, int, int, int]:
+        period = datetime.now(timezone.utc).strftime("%Y-%m")
+        used = self.conn.execute(
+            "select tokens_in, llm_calls from usage_monthly where user_id = %s and period = %s",
+            (user_id, period),
+        ).fetchone()
+        cap = self.conn.execute(
+            "select monthly_token_cap, monthly_llm_call_cap from quota_limits where user_id = %s",
+            (user_id,),
+        ).fetchone()
+        tokens = int(used["tokens_in"]) if used else 0
+        calls = int(used["llm_calls"]) if used else 0
+        token_cap = int(cap["monthly_token_cap"]) if cap else 200000
+        call_cap = int(cap["monthly_llm_call_cap"]) if cap else 400
+        return tokens, calls, token_cap, call_cap
+
+    def add_usage(self, user_id: str, tokens: int, calls: int) -> None:
+        period = datetime.now(timezone.utc).strftime("%Y-%m")
+        self.conn.execute(
+            """
+            insert into usage_monthly (user_id, period, tokens_in, tokens_out, llm_calls)
+            values (%s, %s, %s, 0, %s)
+            on conflict (user_id, period) do update set
+              tokens_in = usage_monthly.tokens_in + excluded.tokens_in,
+              llm_calls = usage_monthly.llm_calls + excluded.llm_calls
+            """,
+            (user_id, period, tokens, calls),
+        )
+
+    def user_key_ciphertext(self, user_id: str) -> str | None:
+        row = self.conn.execute(
+            "select openai_key_ciphertext from user_secrets where user_id = %s",
+            (user_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return row["openai_key_ciphertext"]
+
+    def save_user_key(self, user_id: str, ciphertext: str, key_hint: str) -> None:
+        self.conn.execute(
+            """
+            insert into user_secrets (user_id, openai_key_ciphertext, key_hint)
+            values (%s, %s, %s)
+            on conflict (user_id) do update set
+              openai_key_ciphertext = excluded.openai_key_ciphertext,
+              key_hint = excluded.key_hint,
+              updated_at = now()
+            """,
+            (user_id, ciphertext, key_hint),
+        )
+
+    def clear_user_key(self, user_id: str) -> None:
+        self.conn.execute("delete from user_secrets where user_id = %s", (user_id,))
+
+    def key_hint(self, user_id: str) -> str | None:
+        row = self.conn.execute(
+            "select key_hint from user_secrets where user_id = %s",
+            (user_id,),
+        ).fetchone()
+        return row["key_hint"] if row else None
+
+    def notify(self, user_id: str, kind: str, payload: dict[str, Any], channel: str) -> None:
+        self.conn.execute(
+            """
+            insert into notifications (user_id, kind, payload, channel, sent_at)
+            values (%s, %s, %s, %s, case when %s = 'email' then now() else null end)
+            """,
+            (user_id, kind, Json(payload), channel, channel),
+        )
+
+    def ready_users(self) -> list[str]:
+        rows = self.conn.execute(
+            "select user_id from profiles where onboarding_step = 'done'"
+        ).fetchall()
+        return [str(row["user_id"]) for row in rows]
+
+    def submits_today(self, user_id: str) -> int:
+        row = self.conn.execute(
+            """
+            select count(*) as n from work_queue
+            where user_id = %s
+              and kind = 'apply'
+              and payload->>'mode' = 'submit'
+              and status <> 'failed'
+              and created_at >= date_trunc('day', now() at time zone 'utc')
+            """,
+            (user_id,),
+        ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def preferences_flags(self, user_id: str) -> dict[str, Any] | None:
+        return self.conn.execute(
+            "select auto_apply, daily_application_cap, min_score from preferences where user_id = %s",
+            (user_id,),
+        ).fetchone()
+
+    def enqueue(self, kind: str, user_id: str | None, payload: dict[str, Any], key: str) -> None:
+        self.conn.execute(
+            """
+            insert into work_queue (kind, user_id, payload, idempotency_key)
+            values (%s, %s, %s, %s)
+            on conflict (idempotency_key) do nothing
+            """,
+            (kind, user_id, Json(payload), key),
+        )
+
+    def claim(self, worker_id: str) -> dict[str, Any] | None:
+        self.conn.execute(
+            """
+            update work_queue
+            set status = 'queued', locked_at = null, updated_at = now(),
+                run_after = now() + interval '30 seconds'
+            where status = 'running'
+              and locked_at < now() - interval '15 minutes'
+              and attempts < max_attempts
+            """
+        )
+        row = self.conn.execute(
+            """
+            update work_queue set
+              status = 'running',
+              locked_at = now(),
+              locked_by = %s,
+              attempts = attempts + 1,
+              updated_at = now()
+            where id = (
+              select id from work_queue
+              where status = 'queued' and run_after <= now()
+              order by created_at
+              for update skip locked
+              limit 1
+            )
+            returning *
+            """,
+            (worker_id,),
+        ).fetchone()
+        return row
+
+    def complete(self, job_id: str) -> None:
+        self.conn.execute(
+            """
+            update work_queue
+            set status = 'done', last_error = null, updated_at = now()
+            where id = %s
+            """,
+            (job_id,),
+        )
+
+    def fail(self, job_id: str, message: str, attempts: int, max_attempts: int) -> None:
+        if attempts >= max_attempts:
+            self.conn.execute(
+                """
+                update work_queue
+                set status = 'failed', last_error = %s, updated_at = now()
+                where id = %s
+                """,
+                (message[:500], job_id),
+            )
+            return
+        delay = 30 if attempts <= 1 else 120
+        self.conn.execute(
+            """
+            update work_queue
+            set status = 'queued', last_error = %s, locked_at = null,
+                run_after = now() + make_interval(secs => %s), updated_at = now()
+            where id = %s
+            """,
+            (message[:500], delay, job_id),
+        )
+
+    def mark_schedule(self, name: str) -> None:
+        self.conn.execute(
+            """
+            insert into scheduler_state (name, ran_at) values (%s, now())
+            on conflict (name) do update set ran_at = now()
+            """,
+            (name,),
+        )
+
+
+def _job(row: dict[str, Any]) -> JobPosting:
+    raw = row["raw"] if isinstance(row["raw"], dict) else {}
+    posted = row["posted_at"]
+    return JobPosting(
+        source=row["source"],
+        external_id=row["external_id"],
+        company=row["company"],
+        board=row["board"],
+        title=row["title"],
+        location=row["location"] or "",
+        remote=row["is_remote"],
+        url=row["url"] or "",
+        description=row["description"] or "",
+        department=row["department"] or "",
+        posted_at=posted.isoformat() if hasattr(posted, "isoformat") else posted,
+        raw=raw,
+    )

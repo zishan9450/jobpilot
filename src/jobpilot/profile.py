@@ -64,6 +64,12 @@ class Preferences:
     dealbreakers: tuple[str, ...]
     max_years_required: int | None
     min_score: float
+    salary_floor: int | None = None
+    salary_currency: str = "USD"
+    include_companies: tuple[str, ...] = ()
+    exclude_companies: tuple[str, ...] = ()
+    daily_application_cap: int = 5
+    auto_apply: bool = False
 
 
 @dataclass(frozen=True)
@@ -124,11 +130,21 @@ def _as_str_tuple(raw: Any) -> tuple[str, ...]:
     return tuple(str(item).strip() for item in raw if str(item).strip())
 
 
-def load_profile(path: Path | str) -> Profile:
-    source = Path(path)
-    data = yaml.safe_load(source.read_text(encoding="utf-8"))
+def _remote_flag(raw: Any) -> bool | None:
+    if isinstance(raw, bool) or raw is None:
+        return raw
+    text = str(raw).strip().casefold()
+    if text in {"remote", "true", "yes"}:
+        return True
+    if text in {"onsite", "on-site", "office", "false", "no"}:
+        return False
+    return None
+
+
+def profile_from_mapping(data: Any, source_path: str = "") -> Profile:
+    """Build a locked profile from YAML (CLI) or from database JSON (worker)."""
     if not isinstance(data, dict):
-        raise ValueError(f"profile at {source} must be a mapping")
+        raise ValueError("profile must be a mapping")
     person_raw = data.get("person") or {}
     if not isinstance(person_raw, dict):
         raise ValueError("profile.person must be a mapping")
@@ -190,14 +206,22 @@ def load_profile(path: Path | str) -> Profile:
     if not isinstance(prefs_raw, dict):
         prefs_raw = {}
     max_years = prefs_raw.get("max_years_required")
+    salary = prefs_raw.get("salary_floor")
+    cap = prefs_raw.get("daily_application_cap")
     preferences = Preferences(
         locations=_as_str_tuple(prefs_raw.get("locations")),
-        remote=prefs_raw.get("remote") if isinstance(prefs_raw.get("remote"), bool) else None,
+        remote=_remote_flag(prefs_raw.get("remote")),
         seniority=_as_str_tuple(prefs_raw.get("seniority")),
-        target_titles=_as_str_tuple(prefs_raw.get("target_titles")),
+        target_titles=_as_str_tuple(prefs_raw.get("target_titles") or prefs_raw.get("titles")),
         dealbreakers=_as_str_tuple(prefs_raw.get("dealbreakers")),
         max_years_required=int(max_years) if max_years is not None else None,
         min_score=float(prefs_raw.get("min_score") or 0.28),
+        salary_floor=int(salary) if salary not in (None, "") else None,
+        salary_currency=str(prefs_raw.get("salary_currency") or "USD"),
+        include_companies=_as_str_tuple(prefs_raw.get("include_companies")),
+        exclude_companies=_as_str_tuple(prefs_raw.get("exclude_companies")),
+        daily_application_cap=int(cap) if cap not in (None, "") else 5,
+        auto_apply=bool(prefs_raw.get("auto_apply") or False),
     )
     return Profile(
         person=person,
@@ -207,8 +231,16 @@ def load_profile(path: Path | str) -> Profile:
         projects=tuple(projects),
         education=tuple(education),
         preferences=preferences,
-        source_path=str(source),
+        source_path=source_path,
     )
+
+
+def load_profile(path: Path | str) -> Profile:
+    source = Path(path)
+    data = yaml.safe_load(source.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"profile at {source} must be a mapping")
+    return profile_from_mapping(data, source_path=str(source))
 
 
 def profile_corpus(profile: Profile) -> str:
