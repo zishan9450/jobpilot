@@ -39,15 +39,31 @@ def test_greenhouse_dry_run_fills_known_fields_and_does_not_submit(
     assert actions["#email"][1] == "avery.shah@example.com"
     assert actions["#resume"] == ("upload", "/tmp/avery-resume.md")
     auth = next(field for field in plan.fields if field.selector == "#question_auth")
-    assert auth.action == "review"
-    assert auth.value is None
-    assert "#question_auth" not in actions
+    assert auth.action == "fill"
+    assert auth.source == "answer_bank"
+    assert auth.value
+    assert actions["#question_auth"][0] == "fill"
     assert "#question_why" not in actions
     assert "Why do you want to work here?" in plan.unknown_questions
     assert execution.status == "needs_answers"
     assert not any(action == "check" for action, _selector, _value in execution.actions)
     assert not any(action == "submit" for action, _selector, _value in execution.actions)
     assert "password" not in " ".join(selector for _action, selector, _value in execution.actions)
+
+
+def test_work_authorisation_without_a_saved_answer_stays_flagged(profile: Profile) -> None:
+    plan, execution = apply_html(
+        _html("greenhouse_form.html"),
+        url="https://boards.greenhouse.io/example/jobs/101",
+        profile=profile,
+        answers=[],
+        cover="",
+        resume_path="/tmp/avery-resume.md",
+    )
+    auth = next(field for field in plan.fields if field.selector == "#question_auth")
+    assert auth.action == "review"
+    assert auth.value is None
+    assert not execution.submitted
 
 
 def test_lever_and_ashby_map_answers(profile: Profile, answers_path: Path) -> None:

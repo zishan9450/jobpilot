@@ -8,7 +8,12 @@ import { requireUser } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
-export default async function DashboardPage() {
+export default async function DashboardPage({
+  searchParams,
+}: {
+  searchParams?: Promise<{ tab?: string }>;
+}) {
+  const tab = (await searchParams)?.tab ?? "overview";
   const { supabase, user } = await requireUser();
   const { data: profile } = await supabase.from("profiles").select("onboarding_step, full_name").single();
   if (!profile || profile.onboarding_step !== "done") redirect("/onboarding");
@@ -26,6 +31,14 @@ export default async function DashboardPage() {
     counts.set(row.status, (counts.get(row.status) ?? 0) + 1);
   }
   const prepared = counts.get("prepared") ?? 0;
+  const { data: submitted } =
+    tab === "submitted"
+      ? await supabase
+          .from("submit_audit")
+          .select("id, company, title, confirmation, outcome, submitted_at")
+          .order("submitted_at", { ascending: false })
+          .limit(30)
+      : { data: [] };
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -37,6 +50,34 @@ export default async function DashboardPage() {
         </div>
         <RunPipeline userId={user.id} />
       </div>
+      <div className="flex gap-2 text-sm">
+        <Link href="/dashboard" className={tab === "overview" ? "underline" : "text-muted-foreground"}>
+          Overview
+        </Link>
+        <Link href="/dashboard?tab=submitted" className={tab === "submitted" ? "underline" : "text-muted-foreground"}>
+          Submitted
+        </Link>
+      </div>
+      {tab === "submitted" ? (
+        <Card>
+          <CardHeader>
+            <CardTitle>Confirmations</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-3 text-sm">
+            {(submitted ?? []).length === 0 ? <p className="text-muted-foreground">Nothing submitted yet.</p> : null}
+            {(submitted ?? []).map((row) => (
+              <div key={row.id}>
+                <p className="font-medium">
+                  {row.title} at {row.company}
+                </p>
+                <p className="text-muted-foreground">
+                  {row.outcome} · {row.confirmation || "No confirmation text"}
+                </p>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      ) : null}
       <div className="grid gap-3 sm:grid-cols-4">
         {["prepared", "approved", "needs_you", "submitted"].map((status) => (
           <Card key={status}>

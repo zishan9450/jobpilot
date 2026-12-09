@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup, Tag
 from rapidfuzz import fuzz
 
 from jobpilot.answers.bank import AnswerEntry, match_question
+from jobpilot.apply.standing import StandingAnswers, answer_for_label, is_sensitive_label
 from jobpilot.profile import Profile
 
 # Longer phrases first so "first name" wins over "name".
@@ -250,6 +251,7 @@ def map_fields(
     challenge: str | None,
     cover: str,
     resume_path: str,
+    standing: StandingAnswers | None = None,
 ) -> ApplyPlan:
     controls, submit_selector = extract_controls(html)
     if not supported:
@@ -292,6 +294,40 @@ def map_fields(
                 FieldPlan(control.selector, control.label, control.kind, "review", None, "human")
             )
             continue
+        if is_sensitive_label(control.label):
+            saved = answer_for_label(standing, control.label)
+            bank = match_question(control.label.strip() or control.selector, answers)
+            source = "standing"
+            if not saved and bank is not None:
+                saved = bank.answer
+                source = "answer_bank"
+            question = control.label.strip() or control.selector
+            if saved:
+                action = "select" if control.kind == "select" else "fill"
+                option = _option_match(saved, control.options) if control.kind == "select" else saved
+                if control.kind == "select" and option is None:
+                    unknown.append(question)
+                    fields.append(
+                        FieldPlan(control.selector, control.label, control.kind, "review", None, "needs you", question)
+                    )
+                else:
+                    fields.append(
+                        FieldPlan(
+                            control.selector,
+                            control.label,
+                            control.kind,
+                            action,
+                            option,
+                            source,
+                            question,
+                        )
+                    )
+            else:
+                unknown.append(question)
+                fields.append(
+                    FieldPlan(control.selector, control.label, control.kind, "review", None, "needs you", question)
+                )
+            continue
         key = _profile_key(control.label)
         if control.kind == "file" and (key == "resume" or len(file_controls) == 1):
             fields.append(
@@ -300,6 +336,8 @@ def map_fields(
             continue
         if key:
             value = resume_path if key == "resume" else _profile_value(profile, key, cover)
+            if not value and standing is not None:
+                value = answer_for_label(standing, control.label) or ""
             action = "upload" if key == "resume" or control.kind == "file" else "fill"
             if key == "cover" and not value:
                 fields.append(FieldPlan(control.selector, control.label, control.kind, "skip", None, "empty"))

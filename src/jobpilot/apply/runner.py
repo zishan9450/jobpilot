@@ -74,6 +74,8 @@ class ApplyExecution:
     status: str
     blocked_reason: str | None
     actions: list[tuple[str, str, str | None]]
+    confirmation_html: str = ""
+    screenshot: bytes | None = None
 
 
 def submit_allowed(mode: str, confirm: str | None, plan: ApplyPlan) -> tuple[bool, str | None]:
@@ -182,6 +184,7 @@ def build_plan(
     answers: list[AnswerEntry],
     cover: str,
     resume_path: str,
+    standing: object | None = None,
 ) -> ApplyPlan:
     detection = detect_ats(url, html)
     return map_fields(
@@ -195,6 +198,7 @@ def build_plan(
         challenge=detection.challenge,
         cover=cover,
         resume_path=resume_path,
+        standing=standing,  # type: ignore[arg-type]
     )
 
 
@@ -209,6 +213,7 @@ def apply_html(
     mode: str = "dry-run",
     confirm: str | None = None,
     filler: MemoryFiller | None = None,
+    standing: object | None = None,
 ) -> tuple[ApplyPlan, ApplyExecution]:
     plan = redact_sensitive(
         build_plan(
@@ -218,6 +223,7 @@ def apply_html(
             answers=answers,
             cover=cover,
             resume_path=resume_path,
+            standing=standing,
         )
     )
     execution = execute_plan(plan, filler or MemoryFiller(), mode=mode, confirm=confirm)

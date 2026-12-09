@@ -5,6 +5,8 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { createClient } from "@/lib/supabase/client";
+import { enqueueWork } from "@/lib/enqueue";
+import { minuteKey } from "@/lib/utils";
 import { answerSchema } from "@/lib/validation";
 
 function normalize(question: string) {
@@ -20,10 +22,11 @@ export function QuestionInbox({
   questions,
 }: {
   userId: string;
-  questions: Array<{ id: string; question: string }>;
+  questions: Array<{ id: string; question: string; application_id?: string | null }>;
 }) {
   const router = useRouter();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [standing, setStanding] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
 
   async function save(id: string, question: string) {
@@ -47,8 +50,24 @@ export function QuestionInbox({
       return;
     }
     const updated = await supabase.from("pending_questions").update({ status: "answered" }).eq("id", id);
-    if (updated.error) setError(updated.error.message);
-    else router.refresh();
+    if (updated.error) {
+      setError(updated.error.message);
+      return;
+    }
+    const applicationId = questions.find((item) => item.id === id)?.application_id;
+    if (standing[id] !== false && applicationId) {
+      try {
+        await enqueueWork(
+          "replan_application",
+          { application_id: applicationId },
+          minuteKey("replan", applicationId),
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Saved, but the application was not replanned");
+        return;
+      }
+    }
+    router.refresh();
   }
 
   if (questions.length === 0) {
@@ -64,6 +83,14 @@ export function QuestionInbox({
             value={drafts[item.id] ?? ""}
             onChange={(event) => setDrafts({ ...drafts, [item.id]: event.target.value })}
           />
+          <label className="mt-2 flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={standing[item.id] !== false}
+              onChange={(event) => setStanding({ ...standing, [item.id]: event.target.checked })}
+            />
+            Save as a standing answer
+          </label>
           <Button className="mt-2" size="sm" onClick={() => void save(item.id, item.question)}>
             Save to the bank
           </Button>

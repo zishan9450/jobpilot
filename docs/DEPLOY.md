@@ -22,7 +22,8 @@ Set these in the host, never in git. Root `.env` is for the worker and the CLI. 
 | `OPENAI_MODEL` | worker, CLI | no | Default `gpt-4o-mini` |
 | `RESEND_API_KEY` | worker | no | When set, match notifications can be emailed |
 | `RESEND_FROM` | worker | with Resend | Verified sender, for example `Jobpilot <jobs@yourdomain>` |
-| `JOBPILOT_ALLOW_LIVE_SUBMIT` | worker | no | `0` forces every apply into dry-run. Default allows submit after approval |
+| `JOBPILOT_ALLOW_LIVE_SUBMIT` | worker | no | Master switch. Default `0` keeps every apply a dry run. Set `1` only when auto-submit or Approve + SUBMIT should press the final button. |
+| `APP_ENCRYPTION_KEY` | worker | required for standing answers and BYO keys | Fernet key. Standing CTC, work authorisation, and demographics are encrypted with this same key. Do not generate it in the repo. |
 | `DISCOVER_LIMIT` | worker | no | Max postings stored per source per run. Default `80` |
 | `PREPARE_LIMIT` | worker | no | Max packets prepared per user per refresh. Default `8` |
 | `DISCOVER_DELAY_SECONDS` | worker | no | Pause between boards. Default `0.5` |
@@ -165,7 +166,7 @@ The worker image installs Playwright and Chromium so a dry run can read Greenhou
 
 ### After the pipeline-quality migration
 
-Apply `supabase/migrations/20251209120000_sources_currency_repair.sql` (or `supabase db push`). It adds India and data/AI boards, turns a salary floor of 500,000+ that was stored as USD into INR, and moves dry-run applications that were marked approved back to prepared. Then click **Rescore** on the dashboard. Do not set `JOBPILOT_ALLOW_LIVE_SUBMIT` on Railway.
+Apply `supabase db push` so `20251209143000_auto_submit.sql` is included. It adds standing answers, the auto-submit columns, `submit_unconfirmed`, and the immutable audit table. Set `APP_ENCRYPTION_KEY` on the worker before anyone saves CTC, work authorisation, or demographics. Leave `JOBPILOT_ALLOW_LIVE_SUBMIT` at `0` until you want real submits, then set it to `1` and turn on auto-submit or use Approve + SUBMIT. Redeploy the worker and the web app.
 
 ### 4. Email
 

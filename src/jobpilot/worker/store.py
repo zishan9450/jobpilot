@@ -596,9 +596,162 @@ class Store:
 
     def preferences_flags(self, user_id: str) -> dict[str, Any] | None:
         return self.conn.execute(
-            "select auto_apply, daily_application_cap, min_score from preferences where user_id = %s",
+            """
+            select auto_apply, auto_submit, auto_submit_min_score, daily_application_cap,
+                   company_cooldown_days, ats_allowlist, pause_all, min_score
+            from preferences where user_id = %s
+            """,
             (user_id,),
         ).fetchone()
+
+    def standing_row(self, user_id: str) -> dict[str, Any] | None:
+        return self.conn.execute(
+            """
+            select links, notice_period, relocate, pronouns, years_experience, sensitive_ciphertext
+            from standing_answers where user_id = %s
+            """,
+            (user_id,),
+        ).fetchone()
+
+    def save_standing(
+        self,
+        user_id: str,
+        *,
+        links: dict[str, str],
+        notice_period: str,
+        relocate: dict[str, bool],
+        pronouns: str,
+        years_experience: str,
+        sensitive_ciphertext: str | None,
+    ) -> None:
+        self.conn.execute(
+            """
+            insert into standing_answers (
+              user_id, links, notice_period, relocate, pronouns, years_experience, sensitive_ciphertext
+            ) values (%s, %s, %s, %s, %s, %s, %s)
+            on conflict (user_id) do update set
+              links = excluded.links,
+              notice_period = excluded.notice_period,
+              relocate = excluded.relocate,
+              pronouns = excluded.pronouns,
+              years_experience = excluded.years_experience,
+              sensitive_ciphertext = excluded.sensitive_ciphertext,
+              updated_at = clock_timestamp()
+            """,
+            (
+                user_id,
+                Json(links),
+                notice_period,
+                Json(relocate),
+                pronouns,
+                years_experience,
+                sensitive_ciphertext,
+            ),
+        )
+        self.conn.execute(
+            "update profiles set links = coalesce(links, '{}'::jsonb) || %s::jsonb where user_id = %s",
+            (Json(links), user_id),
+        )
+
+    def match_verdict(self, user_id: str, job_id: str) -> dict[str, Any] | None:
+        return self.conn.execute(
+            """
+            select label, final_score from user_job_matches
+            where user_id = %s and job_id = %s
+            """,
+            (user_id, job_id),
+        ).fetchone()
+
+    def company_recent(self, user_id: str, company: str, days: int) -> bool:
+        row = self.conn.execute(
+            """
+            select 1 from applications
+            where user_id = %s
+              and lower(company) = lower(%s)
+              and status in ('submitted', 'submit_unconfirmed')
+              and coalesce(submitted_at, updated_at) > clock_timestamp() - make_interval(days => %s)
+            limit 1
+            """,
+            (user_id, company, days),
+        ).fetchone()
+        return row is not None
+
+    def has_submit_audit(self, user_id: str, job_id: str) -> bool:
+        row = self.conn.execute(
+            "select 1 from submit_audit where user_id = %s and job_id = %s",
+            (user_id, job_id),
+        ).fetchone()
+        return row is not None
+
+    def insert_audit(
+        self,
+        user_id: str,
+        application_id: str,
+        job_id: str,
+        company: str,
+        title: str,
+        url: str,
+        fields: list[dict[str, Any]],
+        confirmation: str,
+        outcome: str,
+    ) -> None:
+        self.conn.execute(
+            """
+            insert into submit_audit (
+              user_id, application_id, job_id, company, title, url, fields, confirmation, outcome
+            ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (user_id, application_id, job_id, company, title, url, Json(fields), confirmation, outcome),
+        )
+
+    def claim_submit(self, user_id: str, application_id: str, claim: str) -> bool:
+        row = self.conn.execute(
+            """
+            update applications
+            set review = coalesce(review, '{}'::jsonb) || jsonb_build_object('submit_claim', %s)
+            where user_id = %s and id = %s
+              and status not in ('submitted', 'submit_unconfirmed')
+              and coalesce(review->>'submit_claim', '') = ''
+            returning id
+            """,
+            (claim, user_id, application_id),
+        ).fetchone()
+        return row is not None
+
+    def clear_submit_claim(self, user_id: str, application_id: str) -> None:
+        self.conn.execute(
+            """
+            update applications
+            set review = coalesce(review, '{}'::jsonb) - 'submit_claim'
+            where user_id = %s and id = %s
+              and status not in ('submitted', 'submit_unconfirmed')
+            """,
+            (user_id, application_id),
+        )
+
+    def pending_count(self, user_id: str, application_id: str) -> int:
+        row = self.conn.execute(
+            """
+            select count(*) as n from pending_questions
+            where user_id = %s and application_id = %s and status = 'pending'
+            """,
+            (user_id, application_id),
+        ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def submissions_today(self, user_id: str) -> list[dict[str, Any]]:
+        return list(
+            self.conn.execute(
+                """
+                select company, title, confirmation, outcome
+                from submit_audit
+                where user_id = %s
+                  and submitted_at >= date_trunc('day', clock_timestamp() at time zone 'utc')
+                order by submitted_at
+                """,
+                (user_id,),
+            ).fetchall()
+        )
 
     def enqueue(self, kind: str, user_id: str | None, payload: dict[str, Any], key: str) -> None:
         self.conn.execute(

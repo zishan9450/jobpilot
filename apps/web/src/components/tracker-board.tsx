@@ -17,6 +17,7 @@ export type TrackerCard = {
   status: string;
   notes: string;
   source: string;
+  review?: { hold_reason?: string } | null;
 };
 
 export function TrackerBoard({ userId, cards }: { userId: string; cards: TrackerCard[] }) {
@@ -90,6 +91,9 @@ export function TrackerBoard({ userId, cards }: { userId: string; cards: Tracker
                       {card.title}
                     </Link>
                     <p className="text-muted-foreground">{card.company}</p>
+                    {card.review?.hold_reason ? (
+                      <p className="mt-1 text-xs text-muted-foreground">Why not submitted: {card.review.hold_reason}</p>
+                    ) : null}
                     {card.url ? (
                       <a className="text-primary underline" href={card.url}>
                         Posting

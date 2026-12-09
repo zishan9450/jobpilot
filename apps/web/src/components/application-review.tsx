@@ -16,6 +16,8 @@ type Review = {
   screenshot_jpeg?: string;
   prompt_injection?: string;
   form_source?: string;
+  hold_reason?: string;
+  confirmation?: string;
 };
 
 export function ApplicationReview({
@@ -81,11 +83,8 @@ export function ApplicationReview({
         if (updateError) throw new Error(updateError.message);
       } else {
         if (mode === "submit" && confirm !== "SUBMIT") throw new Error("Type SUBMIT to send the application");
-        await enqueueWork(
-          "apply",
-          { application_id: application.id, mode },
-          minuteKey("apply", `${application.id}:${mode}`),
-        );
+        const key = mode === "submit" ? `apply:${application.id}:submit` : minuteKey("apply", `${application.id}:${mode}`);
+        await enqueueWork("apply", { application_id: application.id, mode, source: "manual" }, key);
       }
       router.refresh();
     } catch (err) {
@@ -99,6 +98,10 @@ export function ApplicationReview({
   return (
     <div className="space-y-4">
       <p className="text-sm">{dryRunHeadline(application.apply_result)}</p>
+      {application.review?.hold_reason ? (
+        <p className="text-sm text-muted-foreground">Why not submitted: {application.review.hold_reason}</p>
+      ) : null}
+      {application.review?.confirmation ? <p className="text-sm">Confirmation: {application.review.confirmation}</p> : null}
       {application.used_fallback ? <p className="text-sm text-muted-foreground">The summary and cover note fell back to the locked template.</p> : null}
       {(application.violations ?? []).length > 0 ? (
         <ul className="text-sm text-destructive">

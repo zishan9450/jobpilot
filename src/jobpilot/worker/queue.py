@@ -9,10 +9,12 @@ from jobpilot.worker.pipeline import (
     prepare_application,
     provider_for,
     refresh_user,
+    replan_application,
     revalidate,
     run_apply,
     run_discover,
     run_extract,
+    send_digest,
 )
 from jobpilot.worker.settings import WorkerSettings
 from jobpilot.worker.store import Store
@@ -36,6 +38,7 @@ def dispatch(store: Store, settings: WorkerSettings, row: dict) -> None:
         if user_id is None:
             for ready in store.ready_users():
                 store.enqueue("refresh", ready, {}, f"refresh:{ready}:{_day()}")
+                store.enqueue("digest", ready, {}, f"digest:{ready}:{_day()}")
         return
     if user_id is None:
         raise RuntimeError(f"{kind} requires a user")
@@ -59,7 +62,21 @@ def dispatch(store: Store, settings: WorkerSettings, row: dict) -> None:
     if kind == "apply":
         application_id = str(payload.get("application_id") or "")
         mode = str(payload.get("mode") or "dry-run")
-        run_apply(store, user_id, application_id, settings, mode=mode)
+        run_apply(
+            store,
+            user_id,
+            application_id,
+            settings,
+            mode=mode,
+            source=str(payload.get("source") or "manual"),
+        )
+        return
+    if kind == "replan_application":
+        application_id = str(payload.get("application_id") or "")
+        replan_application(store, user_id, application_id, settings)
+        return
+    if kind == "digest":
+        send_digest(store, user_id, settings)
         return
     if kind == "revalidate_application":
         application_id = str(payload.get("application_id") or "")
