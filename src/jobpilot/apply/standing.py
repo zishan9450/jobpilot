@@ -17,7 +17,13 @@ _INDIA = re.compile(r"(?i)\bindia\b")
 _RELOCATE = re.compile(r"(?i)\brelocat")
 _PRONOUN = re.compile(r"(?i)\bpronoun")
 _DEMO = re.compile(r"(?i)\b(gender|race|ethnic|veteran|disability|self-identify|demographic)\b")
-_YEARS = re.compile(r"(?i)(years? of experience|experience in years|years of relevant)")
+_YEARS = re.compile(r"(?i)(years? of experience|experience in years|years of relevant|total years)")
+_TWITTER = re.compile(r"(?i)\b(twitter|x\.com)\b|twitter\s*/\s*x|\bx\s*/\s*twitter")
+_BASED = re.compile(r"(?i)\bbased out of\s+([A-Za-z][A-Za-z .'-]{1,40})")
+_OVER18 = re.compile(r"(?i)(over the age of 18|at least 18|18 years of age|18 or older|\bover 18\b)")
+_RELOCATE_TO = re.compile(
+    r"(?i)(?:relocate to|relocation to|willing to relocate to|open to relocation to)\s+([A-Za-z][A-Za-z .'-]{1,40})"
+)
 _SENSITIVE = re.compile(
     r"(?i)(salary|ctc|\bpay\b|compensation|package|notice|"
     r"authori[sz]|sponsorship|\bvisa\b|work permit|"
@@ -148,18 +154,25 @@ def answer_for_label(
         return _blank(company)
     if _TITLE.search(label):
         return _blank(title)
+    based = _based_out(profile, label)
+    if based:
+        return based
+    if _OVER18.search(label):
+        return "Yes"
     if standing is None:
         return None
     if _NAUKRI.search(label) and re.search(r"(?i)\b(url|link|profile)\b", label):
-        return _blank(standing.links.get("naukri"))
+        return _link(standing, profile, "naukri")
     if _OTHER_URL.search(label):
-        return _blank(standing.links.get("other") or standing.links.get("portfolio") or standing.links.get("website"))
+        return _link(standing, profile, "other", "portfolio", "website")
+    if _TWITTER.search(label):
+        return _link(standing, profile, "twitter", "x")
     if _LINKEDIN.search(label):
-        return _blank(standing.links.get("linkedin"))
+        return _link(standing, profile, "linkedin")
     if _GITHUB.search(label):
-        return _blank(standing.links.get("github"))
+        return _link(standing, profile, "github")
     if _PORTFOLIO.search(label):
-        return _blank(standing.links.get("portfolio") or standing.links.get("website") or standing.links.get("other"))
+        return _link(standing, profile, "portfolio", "website", "other")
     if _OFFICE.search(label):
         return _yes_no(standing.work_from_office_ok)
     if _NOTICE.search(label):
@@ -192,6 +205,39 @@ def _blank(value: str | None) -> str | None:
     return text or None
 
 
+def _link(standing: StandingAnswers | None, profile: Profile | None, *keys: str) -> str | None:
+    for key in keys:
+        if standing is not None:
+            found = _blank(standing.links.get(key))
+            if found:
+                return found
+        if profile is not None:
+            found = _blank(profile.person.links.get(key))
+            if found:
+                return found
+    return None
+
+
+def _based_out(profile: Profile | None, label: str) -> str | None:
+    found = _BASED.search(label or "")
+    if found is None or profile is None or not profile.person.location.strip():
+        return None
+    city = found.group(1).strip(" ?*.✱")
+    from jobpilot.score.places import location_hits
+
+    home = profile.person.location
+    if location_hits((home,), city) or location_hits((city,), home):
+        return "Yes"
+    return "No"
+
+
+def _named_relocate_city(label: str) -> str | None:
+    found = _RELOCATE_TO.search(label or "")
+    if found is None:
+        return None
+    return found.group(1).strip(" ?*.✱") or None
+
+
 def _yes_no(value: str) -> str | None:
     folded = value.strip().casefold()
     if folded in {"yes", "y", "true"}:
@@ -201,20 +247,39 @@ def _yes_no(value: str) -> str | None:
     return _blank(value)
 
 
+def _open_to_anywhere(standing: StandingAnswers) -> bool:
+    return any(ok and city.casefold() in {"yes", "y", "true"} for city, ok in standing.relocate.items())
+
+
+def _willing_cities(standing: StandingAnswers) -> list[str]:
+    return [city for city, ok in standing.relocate.items() if ok and city.casefold() not in {"yes", "y", "true"}]
+
+
+def _city_is_willing(standing: StandingAnswers, city: str) -> bool:
+    from jobpilot.score.places import location_hits
+
+    willing = _willing_cities(standing)
+    return location_hits(tuple(willing), city) or location_hits((city,), " ".join(willing))
+
+
 def _relocate(standing: StandingAnswers, label: str) -> str | None:
     if not standing.relocate:
         return None
+    named = _named_relocate_city(label)
+    if named:
+        if _open_to_anywhere(standing) or _city_is_willing(standing, named):
+            return "Yes"
+        return "No"
     folded = label.casefold()
     for city, willing in standing.relocate.items():
         if city.casefold() in {"yes", "y", "true"}:
             continue
         if city.casefold() in folded:
             return "Yes" if willing else "No"
-    willing = [city for city, ok in standing.relocate.items() if ok and city.casefold() not in {"yes", "y", "true"}]
-    open_flag = any(ok and city.casefold() in {"yes", "y", "true"} for city, ok in standing.relocate.items())
+    willing = _willing_cities(standing)
     if willing:
         return "Yes, " + ", ".join(willing)
-    if open_flag:
+    if _open_to_anywhere(standing):
         return "Yes, open to relocation"
     return "No"
 

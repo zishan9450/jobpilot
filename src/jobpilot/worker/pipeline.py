@@ -24,6 +24,7 @@ from jobpilot.apply.forms import (
     render_page,
     screenshot_b64,
 )
+from jobpilot.apply.mapping import FieldPlan, field_needs_answer, is_option_only
 from jobpilot.apply.policy import SubmitContext, decide
 from jobpilot.apply.runner import SUBMIT_PHRASE, MemoryFiller, apply_html, execute_plan
 from jobpilot.apply.standing import StandingAnswers, parse_sensitive
@@ -602,11 +603,25 @@ def _submit_decision(
         challenge = str(review.get("human_challenge"))
     unanswered = 0
     if plan is not None:
-        unanswered = len(plan.unknown_questions) + sum(
-            1 for field in plan.fields if field.action in {"review", "queue"}
+        unanswered = sum(1 for field in plan.fields if field_needs_answer(field))
+    elif review.get("fields"):
+        unanswered = sum(
+            1
+            for item in review.get("fields") or []
+            if isinstance(item, dict)
+            and field_needs_answer(
+                FieldPlan(
+                    str(item.get("selector") or ""),
+                    str(item.get("label") or ""),
+                    str(item.get("kind") or ""),
+                    str(item.get("action") or ""),
+                    item.get("value") if isinstance(item.get("value"), str) else None,
+                    str(item.get("source") or ""),
+                )
+            )
         )
     elif review.get("unknown_questions"):
-        unanswered = len(review.get("unknown_questions") or [])
+        unanswered = sum(1 for item in review.get("unknown_questions") or [] if not is_option_only(str(item)))
     match = store.match_verdict(user_id, str(application.get("job_id") or "")) if application.get("job_id") else None
     label = str(match["label"]) if match else "partial"
     score = float(match["final_score"]) if match and match["final_score"] is not None else 0.0
@@ -762,7 +777,7 @@ def run_apply(
             confirm = None
     execution = execute_plan(plan, MemoryFiller(), mode=wanted, confirm=confirm)
     live_ok = wanted == "submit" and (detection.supported or plan.supported) and not detection.challenge
-    if live_ok and not plan.unknown_questions:
+    if live_ok and not any(field_needs_answer(field) for field in plan.fields):
         try:
             from jobpilot.apply.browser import run_browser
 
@@ -975,7 +990,7 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
         render=False,
         standing=load_standing(store, user_id, settings),
     )
-    status = "prepared" if not plan.unknown_questions else "needs_you"
+    status = "needs_you" if any(field_needs_answer(field) for field in plan.fields) else "prepared"
     review = application["review"] if isinstance(application["review"], dict) else {}
     review = {**review, **_review_payload(plan)}
     review.update(extra)

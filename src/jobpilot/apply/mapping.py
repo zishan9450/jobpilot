@@ -66,6 +66,7 @@ class FieldPlan:
     source: str
     question: str | None = None
     match_score: float | None = None
+    required: bool = False
 
 
 @dataclass
@@ -234,7 +235,16 @@ def _profile_key(label: str) -> str | None:
     for phrase, key in _SYNONYMS:
         if re.search(rf"\b{re.escape(phrase)}\b", folded) and (best is None or len(phrase) > best[0]):
             best = (len(phrase), key)
-    return None if best is None else best[1]
+    if best is None:
+        return None
+    key = best[1]
+    # "remote location" is not the person's city. Only short or explicit location labels map.
+    if key == "location" and len(folded.split()) > 5 and not re.search(
+        r"current location|your location|your city|city of residence|where do you live|where are you based",
+        folded,
+    ):
+        return None
+    return key
 
 
 def _is_consent(label: str) -> bool:
@@ -308,15 +318,56 @@ _OPTION_TOKENS = frozenset(
     }
 )
 _PAST_EMPLOYER = re.compile(
-    r"(?i)(been employed by|previously worked|have you previously|ever worked|worked for|worked at|"
-    r"employed by)"
+    r"(?i)(been employed by|previously worked|ever worked|worked for|worked at|employed by)"
 )
+_DURATION = re.compile(
+    r"^(?:below\s+)?(?:<\s*)?\d+\s*\+?(?:\s*(?:yrs?|years?|days?|months?))?"
+    r"(?:\s*(?:to|-)\s*(?:<\s*)?\d+\s*\+?(?:\s*(?:yrs?|years?|days?|months?))?)?$"
+)
+_DECLINE_OPTION = re.compile(
+    r"(?i)(prefer not to (?:say|answer|disclose)|decline to|do not wish|don't wish|not to disclose|not to say)"
+)
+_DEMO_LABEL = re.compile(
+    r"(?i)\b(gender|race|ethnic|veteran|disability|self-identify|demographic|diverse and inclusive)\b"
+)
+_CHOICE_KINDS = {"choice", "radio", "checkbox", "select"}
+
+
+def _clean_option_label(label: str) -> str:
+    text = (label or "").casefold().replace("✱", " ")
+    text = re.sub(r"[^a-z0-9 +<.-]", " ", text)
+    return re.sub(r"\s+", " ", text).strip(" .")
 
 
 def is_option_only(label: str) -> bool:
     """A radio/checkbox caption, not a question. These must not enter the answer queue."""
-    text = re.sub(r"\s+", " ", (label or "").strip().casefold()).strip(" *")
-    return text in _OPTION_TOKENS
+    text = _clean_option_label(label)
+    if text in _OPTION_TOKENS or text == "attach":
+        return True
+    return _DURATION.fullmatch(text) is not None
+
+
+def is_choice_kind(kind: str) -> bool:
+    folded = (kind or "").casefold()
+    return folded in _CHOICE_KINDS or "select" in folded
+
+
+def field_needs_answer(field: FieldPlan) -> bool:
+    """True when this field still blocks 'all fields answered'.
+
+    Blank labels and consent prose are not questions. A required consent
+    checkbox is answered only once it is checked.
+    """
+    label = (field.label or "").strip()
+    if not label or is_option_only(label):
+        return False
+    if field.kind not in {"checkbox", "radio", "choice"} and _is_consent(label):
+        return False
+    if field.action in {"review", "queue"}:
+        return True
+    if field.action == "consent" and field.required and field.kind in {"checkbox", "radio", "choice"}:
+        return True
+    return False
 
 
 def past_employer_answer(profile: Profile, label: str) -> str | None:
@@ -336,9 +387,133 @@ def past_employer_answer(profile: Profile, label: str) -> str | None:
     return "No"
 
 
-def _remember_unknown(unknown: list[str], question: str) -> None:
-    if question and not is_option_only(question):
-        unknown.append(question)
+def _remember_unknown(unknown: list[str], question: str, kind: str = "") -> None:
+    if not question or not question.strip() or is_option_only(question):
+        return
+    if kind not in {"checkbox", "radio", "choice"} and _is_consent(question):
+        return
+    unknown.append(question)
+
+
+def _plain_amount(answer: str) -> float | None:
+    found = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?|days?|months?)?", answer.strip(), re.IGNORECASE)
+    if found is None:
+        return None
+    return float(found.group(1))
+
+
+def _span(option: str) -> tuple[float, float] | None:
+    raw = option.casefold().replace("years", " ").replace("year", " ").replace("yrs", " ").replace("yr", " ")
+    raw = raw.replace("months", " ").replace("month", " ").replace("days", " ").replace("day", " ")
+    below = re.search(r"below\s*(\d+(?:\.\d+)?)", raw)
+    if below:
+        return (0.0, float(below.group(1)) - 0.01)
+    exclusive = re.search(r"<\s*(\d+(?:\.\d+)?)", raw)
+    if exclusive and not re.search(r"\d\s*(?:to|-)\s*\d", raw):
+        return (0.0, float(exclusive.group(1)) - 0.01)
+    pair = re.search(r"(\d+(?:\.\d+)?)\s*(?:to|-)\s*(\d+(?:\.\d+)?)", raw)
+    if pair:
+        low, high = float(pair.group(1)), float(pair.group(2))
+        return (min(low, high), max(low, high))
+    opened = re.search(r"(\d+(?:\.\d+)?)\s*\+", raw)
+    if opened:
+        return (float(opened.group(1)), 100000.0)
+    point = re.search(r"(\d+(?:\.\d+)?)", raw)
+    if point and re.search(r"\d", option):
+        value = float(point.group(1))
+        return (value, value)
+    return None
+
+
+def _bucket(amount: float, options: list[str]) -> str | None:
+    hits: list[tuple[int, float, str]] = []
+    for option in options:
+        span = _span(option)
+        if span is None or not (span[0] <= amount <= span[1]):
+            continue
+        starts = 0 if span[0] == amount else 1
+        hits.append((starts, span[1] - span[0], option))
+    if not hits:
+        return None
+    hits.sort()
+    return hits[0][2]
+
+
+def _yes_no_option(answer: str, options: list[str]) -> str | None:
+    folded = answer.strip().casefold()
+    if folded.startswith("yes"):
+        target = "yes"
+    elif folded.startswith("no"):
+        target = "no"
+    else:
+        return None
+    exact = [option for option in options if option.casefold().strip(" .") == target]
+    if exact:
+        return exact[0]
+    short = [
+        option
+        for option in options
+        if option.casefold().strip().split()[:1] == [target] and len(option.split()) <= 3
+    ]
+    if len(short) == 1:
+        return short[0]
+    return None
+
+
+def _range_options(options: list[str]) -> bool:
+    return any(
+        _span(option) is not None and re.search(r"(?i)(yr|year|day|month|\bto\b|below|\+|<)", option)
+        for option in options
+    )
+
+
+def match_option(answer: str, options: list[str]) -> str | None:
+    """Pick an option, or None when the match would be a guess."""
+    if not answer or not options:
+        return None
+    amount = _plain_amount(answer)
+    if amount is not None and _range_options(options):
+        return _bucket(amount, options)
+    if answer.strip().casefold().startswith(("yes", "no")):
+        return _yes_no_option(answer, options)
+    return _option_match(answer, options)
+
+
+def decline_option(options: list[str]) -> str | None:
+    for option in options:
+        if _DECLINE_OPTION.search(option):
+            return option
+    return None
+
+
+def resolve_answer(
+    label: str,
+    profile: Profile,
+    standing: StandingAnswers | None,
+    answers: list[AnswerEntry],
+) -> tuple[str, str] | None:
+    """The same answer the DOM mapper and the Greenhouse question API both use."""
+    employer = past_employer_answer(profile, label)
+    if employer:
+        return employer, "profile"
+    direct = answer_for_label(standing, label, profile)
+    if direct:
+        return direct, "profile" if standing is None else "standing"
+    key = _profile_key(label)
+    if key and key not in {"resume", "cover"}:
+        value = _profile_value(profile, key, "")
+        if value:
+            return value, "profile"
+    found = match_question(label, answers)
+    if found is not None and found.answer.strip():
+        return found.answer, "answer_bank"
+    return None
+
+
+def _choice_action(kind: str) -> str:
+    if (kind or "").casefold() in {"checkbox", "radio", "choice"}:
+        return "check"
+    return "select"
 
 
 def _map_choice(
@@ -350,30 +525,46 @@ def _map_choice(
     unknown: list[str],
 ) -> None:
     question = control.label.strip()
-    saved = past_employer_answer(profile, question) or answer_for_label(standing, question, profile)
-    source = "profile" if past_employer_answer(profile, question) else "standing"
-    if not saved:
-        found = match_question(question, answers)
-        if found is not None:
-            saved = found.answer
-            source = "answer_bank"
-    if saved and control.options:
-        option = _option_match(saved, control.options)
-        if option:
+    if not question or is_option_only(question):
+        fields.append(FieldPlan(control.selector, question, control.kind, "skip", None, "option"))
+        return
+    if _is_consent(question):
+        if control.required:
             fields.append(
-                FieldPlan(
-                    control.option_selectors.get(option, control.selector),
-                    question,
-                    "choice",
-                    "check",
-                    option,
-                    source,
-                    question,
-                )
+                FieldPlan(control.selector, question, control.kind, "check", "Yes", "consent", question, required=True)
             )
-            return
-    _remember_unknown(unknown, question)
-    fields.append(FieldPlan(control.selector, question, "choice", "review", None, "needs you", question))
+        else:
+            fields.append(FieldPlan(control.selector, question, control.kind, "consent", None, "human", question))
+        return
+    resolved = resolve_answer(question, profile, standing, answers)
+    saved = resolved[0] if resolved else ""
+    source = resolved[1] if resolved else "standing"
+    option: str | None = None
+    if control.options and _DEMO_LABEL.search(question):
+        specific = saved if saved and "prefer not" not in saved.casefold() else ""
+        option = match_option(specific, control.options) if specific else None
+        if option is None:
+            option = decline_option(control.options)
+            source = "standing"
+    elif control.options and saved:
+        option = match_option(saved, control.options)
+    elif saved and control.kind in {"checkbox", "radio"} and saved.casefold().startswith("yes"):
+        fields.append(FieldPlan(control.selector, question, control.kind, "check", "Yes", source, question))
+        return
+    elif saved and control.kind in {"checkbox", "radio"} and saved.casefold().startswith("no"):
+        fields.append(FieldPlan(control.selector, question, control.kind, "skip", "No", source, question))
+        return
+    if option:
+        selector = control.option_selectors.get(option, control.selector)
+        fields.append(
+            FieldPlan(selector, question, control.kind, _choice_action(control.kind), option, source, question)
+        )
+        return
+    if control.options or not saved:
+        _remember_unknown(unknown, question, control.kind)
+        fields.append(FieldPlan(control.selector, question, control.kind, "review", None, "needs you", question))
+        return
+    fields.append(FieldPlan(control.selector, question, control.kind, "fill", saved, source, question))
 
 
 def map_fields(
@@ -413,25 +604,10 @@ def map_fields(
                 FieldPlan(control.selector, control.label, control.kind, "review", None, "unmapped")
             )
             continue
-        if control.kind == "checkbox" and _is_consent(control.label):
-            fields.append(
-                FieldPlan(
-                    control.selector,
-                    control.label,
-                    control.kind,
-                    "consent",
-                    None,
-                    "human",
-                    question=control.label,
-                )
-            )
+        if not control.label.strip() and not (control.kind == "file" and len(file_controls) == 1):
+            fields.append(FieldPlan(control.selector, "", control.kind, "skip", None, "blank"))
             continue
-        if control.kind == "checkbox":
-            fields.append(
-                FieldPlan(control.selector, control.label, control.kind, "review", None, "human")
-            )
-            continue
-        if control.kind == "choice":
+        if control.kind in {"checkbox", "radio", "choice"}:
             _map_choice(control, profile, answers, standing, fields, unknown)
             continue
         if is_sensitive_label(control.label):
@@ -442,9 +618,19 @@ def map_fields(
                 saved = bank.answer
                 source = "answer_bank"
             question = control.label.strip() or control.selector
+            if control.kind == "select" and _DEMO_LABEL.search(question):
+                specific = saved if saved and "prefer not" not in saved.casefold() else ""
+                picked = match_option(specific, control.options) if specific else None
+                if picked is None:
+                    picked = decline_option(control.options)
+                if picked:
+                    fields.append(
+                        FieldPlan(control.selector, control.label, control.kind, "select", picked, "standing", question)
+                    )
+                    continue
             if saved:
                 action = "select" if control.kind == "select" else "fill"
-                option = _option_match(saved, control.options) if control.kind == "select" else saved
+                option = match_option(saved, control.options) if control.kind == "select" else saved
                 if control.kind == "select" and option is None:
                     _remember_unknown(unknown, question)
                     fields.append(
@@ -490,10 +676,16 @@ def map_fields(
         employer = past_employer_answer(profile, question)
         if employer:
             if control.options:
-                option = _option_match(employer, control.options) or employer
-                fields.append(
-                    FieldPlan(control.selector, control.label, control.kind, "select", option, "profile", question)
-                )
+                option = match_option(employer, control.options)
+                if option is None:
+                    _remember_unknown(unknown, question, control.kind)
+                    fields.append(
+                        FieldPlan(control.selector, control.label, control.kind, "review", None, "needs you", question)
+                    )
+                else:
+                    fields.append(
+                        FieldPlan(control.selector, control.label, control.kind, "select", option, "profile", question)
+                    )
             else:
                 fields.append(
                     FieldPlan(control.selector, control.label, control.kind, "fill", employer, "profile", question)
@@ -502,7 +694,7 @@ def map_fields(
         direct = answer_for_label(standing, question, profile)
         if direct:
             if control.kind == "select":
-                option = _option_match(direct, control.options)
+                option = match_option(direct, control.options)
                 if option is None:
                     _remember_unknown(unknown, question)
                     fields.append(
@@ -524,7 +716,7 @@ def map_fields(
             )
             continue
         if control.kind == "select":
-            option = _option_match(found.answer, control.options)
+            option = match_option(found.answer, control.options)
             if option is None:
                 _remember_unknown(unknown, question)
                 fields.append(
