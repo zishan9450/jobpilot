@@ -338,6 +338,10 @@ class Store:
         return [(row["question"], row["answer"], list(row["tags"] or [])) for row in rows]
 
     def queue_question(self, user_id: str, job_id: str, application_id: str, question: str, normalized: str) -> None:
+        from jobpilot.apply.mapping import is_option_only
+
+        if is_option_only(question):
+            return
         self.conn.execute(
             """
             insert into pending_questions (user_id, application_id, job_id, question, normalized, status)
@@ -611,7 +615,8 @@ class Store:
     def standing_row(self, user_id: str) -> dict[str, Any] | None:
         return self.conn.execute(
             """
-            select links, notice_period, relocate, pronouns, years_experience, sensitive_ciphertext
+            select links, notice_period, relocate, pronouns, years_experience, sensitive_ciphertext,
+                   current_company, current_title, work_from_office_ok
             from standing_answers where user_id = %s
             """,
             (user_id,),
@@ -627,12 +632,16 @@ class Store:
         pronouns: str,
         years_experience: str,
         sensitive_ciphertext: str | None,
+        current_company: str = "",
+        current_title: str = "",
+        work_from_office_ok: str = "",
     ) -> None:
         self.conn.execute(
             """
             insert into standing_answers (
-              user_id, links, notice_period, relocate, pronouns, years_experience, sensitive_ciphertext
-            ) values (%s, %s, %s, %s, %s, %s, %s)
+              user_id, links, notice_period, relocate, pronouns, years_experience, sensitive_ciphertext,
+              current_company, current_title, work_from_office_ok
+            ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             on conflict (user_id) do update set
               links = excluded.links,
               notice_period = excluded.notice_period,
@@ -640,6 +649,9 @@ class Store:
               pronouns = excluded.pronouns,
               years_experience = excluded.years_experience,
               sensitive_ciphertext = excluded.sensitive_ciphertext,
+              current_company = excluded.current_company,
+              current_title = excluded.current_title,
+              work_from_office_ok = excluded.work_from_office_ok,
               updated_at = clock_timestamp()
             """,
             (
@@ -650,6 +662,9 @@ class Store:
                 pronouns,
                 years_experience,
                 sensitive_ciphertext,
+                current_company,
+                current_title,
+                work_from_office_ok,
             ),
         )
         self.conn.execute(

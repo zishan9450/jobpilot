@@ -19,6 +19,9 @@ type Standing = {
   other_authorization: string;
   sponsorship: string;
   demographic: Record<string, string>;
+  current_company: string;
+  current_title: string;
+  work_from_office_ok: string;
 };
 
 const EMPTY: Standing = {
@@ -34,6 +37,9 @@ const EMPTY: Standing = {
   other_authorization: "",
   sponsorship: "",
   demographic: {},
+  current_company: "",
+  current_title: "",
+  work_from_office_ok: "",
 };
 
 export function StandingAnswersForm() {
@@ -89,9 +95,27 @@ export function StandingAnswersForm() {
           <Label>GitHub</Label>
           <Input value={form.links.github ?? ""} onChange={(event) => setForm({ ...form, links: { ...form.links, github: event.target.value } })} />
         </div>
-        <div className="sm:col-span-2">
+        <div>
           <Label>Portfolio</Label>
           <Input value={form.links.portfolio ?? ""} onChange={(event) => setForm({ ...form, links: { ...form.links, portfolio: event.target.value } })} />
+        </div>
+        <div>
+          <Label>Naukri URL</Label>
+          <Input value={form.links.naukri ?? ""} onChange={(event) => setForm({ ...form, links: { ...form.links, naukri: event.target.value } })} />
+        </div>
+        <div className="sm:col-span-2">
+          <Label>Other URL</Label>
+          <Input value={form.links.other ?? ""} onChange={(event) => setForm({ ...form, links: { ...form.links, other: event.target.value } })} />
+        </div>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div>
+          <Label>Current company</Label>
+          <Input value={form.current_company} onChange={(event) => setForm({ ...form, current_company: event.target.value })} />
+        </div>
+        <div>
+          <Label>Current title</Label>
+          <Input value={form.current_title} onChange={(event) => setForm({ ...form, current_title: event.target.value })} />
         </div>
       </div>
       <div className="grid gap-3 sm:grid-cols-3">
@@ -128,7 +152,15 @@ export function StandingAnswersForm() {
       </div>
       <div>
         <Label>Willing to relocate (cities)</Label>
-        <Input value={cities} onChange={(event) => setCities(event.target.value)} placeholder="Pune, Hyderabad" />
+        <Input value={cities} onChange={(event) => setCities(event.target.value)} placeholder="Pune, Hyderabad, or Yes" />
+      </div>
+      <div>
+        <Label>Able to work from the office</Label>
+        <Input
+          value={form.work_from_office_ok}
+          onChange={(event) => setForm({ ...form, work_from_office_ok: event.target.value })}
+          placeholder="Yes or No"
+        />
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <div>

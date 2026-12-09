@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-from jobpilot.apply.standing import StandingAnswers, sensitive_json
+from jobpilot.apply.standing import StandingAnswers, latest_role, sensitive_json
 from jobpilot.worker.crypto import decrypt_secret, encrypt_secret, hint
 from jobpilot.worker.log import configure_logging, log_event
 from jobpilot.worker.queue import process_available
@@ -39,6 +39,9 @@ class StandingBody(BaseModel):
     other_authorization: str = ""
     sponsorship: str = ""
     demographic: dict[str, str] = Field(default_factory=dict)
+    current_company: str = ""
+    current_title: str = ""
+    work_from_office_ok: str = ""
 
 
 def _limit(user_id: str, maximum: int = 8, window: float = 3600) -> None:
@@ -200,6 +203,9 @@ def _standing_view(row: dict | None, settings: WorkerSettings) -> dict[str, obje
             "other_authorization": "",
             "sponsorship": "",
             "demographic": {},
+            "current_company": "",
+            "current_title": "",
+            "work_from_office_ok": "",
         }
     standing = StandingAnswers.from_parts(
         links=row.get("links") if isinstance(row.get("links"), dict) else {},
@@ -208,6 +214,9 @@ def _standing_view(row: dict | None, settings: WorkerSettings) -> dict[str, obje
         pronouns=str(row.get("pronouns") or ""),
         years_experience=str(row.get("years_experience") or ""),
         sensitive={},
+        current_company=str(row.get("current_company") or ""),
+        current_title=str(row.get("current_title") or ""),
+        work_from_office_ok=str(row.get("work_from_office_ok") or ""),
     )
     ciphertext = row.get("sensitive_ciphertext")
     if ciphertext and settings.encryption_key:
@@ -220,6 +229,9 @@ def _standing_view(row: dict | None, settings: WorkerSettings) -> dict[str, obje
             pronouns=standing.pronouns,
             years_experience=standing.years_experience,
             sensitive=parse_sensitive(decrypt_secret(str(ciphertext), settings.encryption_key)),
+            current_company=standing.current_company,
+            current_title=standing.current_title,
+            work_from_office_ok=standing.work_from_office_ok,
         )
     return {
         "links": standing.links,
@@ -234,6 +246,9 @@ def _standing_view(row: dict | None, settings: WorkerSettings) -> dict[str, obje
         "other_authorization": standing.other_authorization,
         "sponsorship": standing.sponsorship,
         "demographic": standing.demographic,
+        "current_company": standing.current_company,
+        "current_title": standing.current_title,
+        "work_from_office_ok": standing.work_from_office_ok,
     }
 
 
@@ -242,8 +257,15 @@ def read_standing(authorization: str | None = Header(default=None)) -> dict[str,
     settings: WorkerSettings = app.state.settings
     user_id = _user_id(authorization, settings)
     with connect(settings.database_url) as conn:
-        row = Store(conn).standing_row(user_id)
-    return _standing_view(row, settings)
+        store = Store(conn)
+        row = store.standing_row(user_id)
+        view = _standing_view(row, settings)
+        company, title = latest_role(store.load_profile(user_id))
+    if not view["current_company"]:
+        view["current_company"] = company
+    if not view["current_title"]:
+        view["current_title"] = title
+    return view
 
 
 @app.post("/v1/standing")
@@ -256,6 +278,9 @@ def write_standing(body: StandingBody, authorization: str | None = Header(defaul
         relocate=body.relocate,
         pronouns=body.pronouns,
         years_experience=body.years_experience,
+        current_company=body.current_company,
+        current_title=body.current_title,
+        work_from_office_ok=body.work_from_office_ok,
         sensitive={
             "current_ctc": body.current_ctc,
             "expected_ctc": body.expected_ctc,
@@ -286,6 +311,9 @@ def write_standing(body: StandingBody, authorization: str | None = Header(defaul
             pronouns=standing.pronouns,
             years_experience=standing.years_experience,
             sensitive_ciphertext=ciphertext,
+            current_company=standing.current_company,
+            current_title=standing.current_title,
+            work_from_office_ok=standing.work_from_office_ok,
         )
     log_event("standing.saved", user_id=user_id)
     return {"saved": True}

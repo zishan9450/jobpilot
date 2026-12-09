@@ -53,6 +53,7 @@ class Control:
     kind: str
     required: bool
     options: list[str] = field(default_factory=list)
+    option_selectors: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -155,9 +156,39 @@ def _kind(element: Tag) -> str:
     return "text"
 
 
+def _block_question(element: Tag) -> str:
+    """The question that owns a radio or checkbox, not the option text."""
+    block = element.find_parent(
+        class_=lambda value: isinstance(value, str)
+        and ("application-question" in value or "custom-question" in value)
+    )
+    if not isinstance(block, Tag):
+        block = element.find_parent("fieldset")
+    if not isinstance(block, Tag):
+        return ""
+    for selector in (".application-label .text", ".application-label", "legend"):
+        node = block.select_one(selector)
+        if isinstance(node, Tag):
+            text = node.get_text(" ", strip=True)
+            if text:
+                return text
+    return ""
+
+
+def _option_caption(element: Tag) -> str:
+    parent = element.find_parent("label")
+    if isinstance(parent, Tag):
+        return parent.get_text(" ", strip=True)
+    sibling = element.find_next(["span", "label"])
+    if isinstance(sibling, Tag) and sibling.parent == element.parent:
+        return sibling.get_text(" ", strip=True)
+    return ""
+
+
 def extract_controls(html: str) -> tuple[list[Control], str]:
     soup = BeautifulSoup(html, "html.parser")
     controls: list[Control] = []
+    grouped: dict[tuple[str, str], Control] = {}
     for element in soup.find_all(["input", "textarea", "select"]):
         if not isinstance(element, Tag):
             continue
@@ -165,6 +196,22 @@ def extract_controls(html: str) -> tuple[list[Control], str]:
         if kind in {"hidden", "submit", "button", "image", "reset", "password"}:
             continue
         selector = selector_for(element)
+        required = element.has_attr("required") or element.get("aria-required") == "true"
+        if kind in {"radio", "checkbox"}:
+            question = _block_question(element)
+            name = str(element.get("name") or "")
+            caption = _option_caption(element)
+            if question and name and caption:
+                key = (question, name if kind == "radio" else f"check:{question}")
+                control = grouped.get(key)
+                if control is None:
+                    control = Control(selector, question, "choice", required, [], {})
+                    grouped[key] = control
+                    controls.append(control)
+                if caption not in control.options:
+                    control.options.append(caption)
+                    control.option_selectors[caption] = selector
+                continue
         label = _label_text(soup, element)
         options: list[str] = []
         if kind == "select":
@@ -173,7 +220,6 @@ def extract_controls(html: str) -> tuple[list[Control], str]:
                     text = option.get_text(" ", strip=True)
                     if text:
                         options.append(text)
-        required = element.has_attr("required") or element.get("aria-required") == "true"
         controls.append(Control(selector, label, kind, required, options))
     submit = soup.select_one("button[type=submit], input[type=submit]")
     submit_selector = ""
@@ -239,6 +285,97 @@ def _option_match(answer: str, options: list[str]) -> str | None:
     return None
 
 
+_OPTION_TOKENS = frozenset(
+    {
+        "yes",
+        "no",
+        "male",
+        "female",
+        "other",
+        "others",
+        "naukri",
+        "prefer not to disclose",
+        "not applicable",
+        "instahyre",
+        "glassdoor",
+        "iim jobs",
+        "linkedin",
+        "type your response",
+        "meesho job site",
+        "0 to 30 days",
+        "30 to 60 days",
+        "60 to 90 days",
+    }
+)
+_PAST_EMPLOYER = re.compile(
+    r"(?i)(been employed by|previously worked|have you previously|ever worked|worked for|worked at|"
+    r"employed by)"
+)
+
+
+def is_option_only(label: str) -> bool:
+    """A radio/checkbox caption, not a question. These must not enter the answer queue."""
+    text = re.sub(r"\s+", " ", (label or "").strip().casefold()).strip(" *")
+    return text in _OPTION_TOKENS
+
+
+def past_employer_answer(profile: Profile, label: str) -> str | None:
+    """Yes only when that employer is in the locked work history. Otherwise No."""
+    if not label or not _PAST_EMPLOYER.search(label):
+        return None
+    folded = label.casefold()
+    for role in profile.experience:
+        name = (role.company or "").strip()
+        if len(name) < 2:
+            continue
+        if name.casefold() in folded:
+            return "Yes"
+        short = name.split(",")[0].strip()
+        if len(short) >= 3 and short.casefold() in folded:
+            return "Yes"
+    return "No"
+
+
+def _remember_unknown(unknown: list[str], question: str) -> None:
+    if question and not is_option_only(question):
+        unknown.append(question)
+
+
+def _map_choice(
+    control: Control,
+    profile: Profile,
+    answers: list[AnswerEntry],
+    standing: StandingAnswers | None,
+    fields: list[FieldPlan],
+    unknown: list[str],
+) -> None:
+    question = control.label.strip()
+    saved = past_employer_answer(profile, question) or answer_for_label(standing, question, profile)
+    source = "profile" if past_employer_answer(profile, question) else "standing"
+    if not saved:
+        found = match_question(question, answers)
+        if found is not None:
+            saved = found.answer
+            source = "answer_bank"
+    if saved and control.options:
+        option = _option_match(saved, control.options)
+        if option:
+            fields.append(
+                FieldPlan(
+                    control.option_selectors.get(option, control.selector),
+                    question,
+                    "choice",
+                    "check",
+                    option,
+                    source,
+                    question,
+                )
+            )
+            return
+    _remember_unknown(unknown, question)
+    fields.append(FieldPlan(control.selector, question, "choice", "review", None, "needs you", question))
+
+
 def map_fields(
     html: str,
     profile: Profile,
@@ -294,8 +431,11 @@ def map_fields(
                 FieldPlan(control.selector, control.label, control.kind, "review", None, "human")
             )
             continue
+        if control.kind == "choice":
+            _map_choice(control, profile, answers, standing, fields, unknown)
+            continue
         if is_sensitive_label(control.label):
-            saved = answer_for_label(standing, control.label)
+            saved = answer_for_label(standing, control.label, profile)
             bank = match_question(control.label.strip() or control.selector, answers)
             source = "standing"
             if not saved and bank is not None:
@@ -306,7 +446,7 @@ def map_fields(
                 action = "select" if control.kind == "select" else "fill"
                 option = _option_match(saved, control.options) if control.kind == "select" else saved
                 if control.kind == "select" and option is None:
-                    unknown.append(question)
+                    _remember_unknown(unknown, question)
                     fields.append(
                         FieldPlan(control.selector, control.label, control.kind, "review", None, "needs you", question)
                     )
@@ -323,7 +463,7 @@ def map_fields(
                         )
                     )
             else:
-                unknown.append(question)
+                _remember_unknown(unknown, question)
                 fields.append(
                     FieldPlan(control.selector, control.label, control.kind, "review", None, "needs you", question)
                 )
@@ -336,8 +476,8 @@ def map_fields(
             continue
         if key:
             value = resume_path if key == "resume" else _profile_value(profile, key, cover)
-            if not value and standing is not None:
-                value = answer_for_label(standing, control.label) or ""
+            if not value:
+                value = answer_for_label(standing, control.label, profile) or ""
             action = "upload" if key == "resume" or control.kind == "file" else "fill"
             if key == "cover" and not value:
                 fields.append(FieldPlan(control.selector, control.label, control.kind, "skip", None, "empty"))
@@ -347,8 +487,38 @@ def map_fields(
 
         question = control.label.strip() or control.selector
         found = match_question(question, answers)
+        employer = past_employer_answer(profile, question)
+        if employer:
+            if control.options:
+                option = _option_match(employer, control.options) or employer
+                fields.append(
+                    FieldPlan(control.selector, control.label, control.kind, "select", option, "profile", question)
+                )
+            else:
+                fields.append(
+                    FieldPlan(control.selector, control.label, control.kind, "fill", employer, "profile", question)
+                )
+            continue
+        direct = answer_for_label(standing, question, profile)
+        if direct:
+            if control.kind == "select":
+                option = _option_match(direct, control.options)
+                if option is None:
+                    _remember_unknown(unknown, question)
+                    fields.append(
+                        FieldPlan(control.selector, control.label, control.kind, "review", None, "needs you", question)
+                    )
+                    continue
+                fields.append(
+                    FieldPlan(control.selector, control.label, control.kind, "select", option, "standing", question)
+                )
+                continue
+            fields.append(
+                FieldPlan(control.selector, control.label, control.kind, "fill", direct, "standing", question)
+            )
+            continue
         if found is None:
-            unknown.append(question)
+            _remember_unknown(unknown, question)
             fields.append(
                 FieldPlan(control.selector, control.label, control.kind, "queue", None, "queued", question)
             )
@@ -356,7 +526,7 @@ def map_fields(
         if control.kind == "select":
             option = _option_match(found.answer, control.options)
             if option is None:
-                unknown.append(question)
+                _remember_unknown(unknown, question)
                 fields.append(
                     FieldPlan(
                         control.selector,
