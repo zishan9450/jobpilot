@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 from jobpilot.models import JobPosting
 from jobpilot.profile import Profile
+from jobpilot.score.fit import experience_years, remote_region_blocked, title_fits, too_senior
 from jobpilot.score.money import salary_below_floor
 from jobpilot.score.places import job_is_remote, location_hits
 from jobpilot.textutil import phrase_hit, tokens
@@ -117,6 +118,8 @@ def _location_miss(profile: Profile, job: JobPosting) -> bool:
         return False
     remote_pref = profile.preferences.remote
     if job_is_remote(job.location, job.remote) and remote_pref is not False:
+        if remote_region_blocked(f"{job.location}\n{job.title}", profile.preferences.locations):
+            return True
         return False
     return True
 
@@ -137,6 +140,9 @@ def prefilter(profile: Profile, job: JobPosting, *, threshold: float) -> Prefilt
         dealbreakers.append(salary_reason)
     if _INTERN.search(job.title) and not _wants_internships(profile):
         dealbreakers.append("internship (not requested)")
+    years = experience_years(profile)
+    if too_senior(job.title, years):
+        dealbreakers.append(f"title is too senior for about {years} years of experience")
     for phrase in profile.preferences.dealbreakers:
         if phrase_hit(phrase, blob):
             dealbreakers.append(phrase)
@@ -164,6 +170,10 @@ def prefilter(profile: Profile, job: JobPosting, *, threshold: float) -> Prefilt
     if location_bonus and not dealbreakers:
         score = min(1.0, score + 0.12)
         reasons.append("location matches a preference")
+    title_ok = title_fits(profile.preferences.target_titles, job.title)
+    if profile.preferences.target_titles and not title_ok and not dealbreakers:
+        reasons.append("title is not a target or a close variant")
+        return PrefilterResult(0.0, keyword, embedding, "filtered", reasons, [], matched)
     if profile.preferences.target_titles and titles == 0 and not dealbreakers:
         score *= 0.45
         reasons.append("title does not match the preferred titles")

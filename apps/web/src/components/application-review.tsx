@@ -84,7 +84,7 @@ export function ApplicationReview({
         await enqueueWork(
           "apply",
           { application_id: application.id, mode },
-          `apply:${application.id}:${mode}`,
+          minuteKey("apply", `${application.id}:${mode}`),
         );
       }
       router.refresh();

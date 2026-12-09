@@ -39,6 +39,7 @@ _SYNONYMS: tuple[tuple[str, str], ...] = (
     ("current location", "location"),
     ("location", "location"),
     ("city", "location"),
+    ("country", "country"),
     ("name", "full_name"),
 )
 _CONSENT = ("privacy", "consent", "terms", "gdpr", "i agree", "acknowledge")
@@ -194,6 +195,12 @@ def _is_consent(label: str) -> bool:
     return any(word in folded for word in _CONSENT)
 
 
+def _country(location: str) -> str:
+    from jobpilot.score.fit import country_from_location
+
+    return country_from_location(location)
+
+
 def _profile_value(profile: Profile, key: str, cover: str) -> str:
     person = profile.person
     first, last = split_name(person.name)
@@ -207,6 +214,7 @@ def _profile_value(profile: Profile, key: str, cover: str) -> str:
         "github": person.links.get("github", ""),
         "website": person.links.get("website", ""),
         "location": person.location,
+        "country": _country(person.location),
         "cover": cover,
         "resume": "",
     }
@@ -244,7 +252,7 @@ def map_fields(
     resume_path: str,
 ) -> ApplyPlan:
     controls, submit_selector = extract_controls(html)
-    if challenge or not supported:
+    if not supported:
         return ApplyPlan(
             ats=ats,
             url=url,
@@ -353,7 +361,7 @@ def map_fields(
         url=url,
         supported=True,
         manual_reason=None,
-        human_challenge=None,
+        human_challenge=challenge,
         fields=fields,
         unknown_questions=unknown,
         submit_selector=submit_selector,

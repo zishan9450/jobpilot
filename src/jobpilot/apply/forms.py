@@ -71,6 +71,37 @@ def redact_sensitive(plan: ApplyPlan) -> ApplyPlan:
     )
 
 
+def dedupe_fields(fields: list[FieldPlan]) -> list[FieldPlan]:
+    """One row per label. Prefer a filled or uploaded field over an empty duplicate."""
+    chosen: dict[str, FieldPlan] = {}
+    order: list[str] = []
+    for field in fields:
+        key = re.sub(r"\s+", " ", (field.label or field.selector).casefold()).strip()
+        if not key:
+            key = f"#{len(order)}"
+        if key not in chosen:
+            chosen[key] = field
+            order.append(key)
+            continue
+        current = chosen[key]
+        better = field.action in {"fill", "upload", "select"} and current.action == "queue"
+        if (not current.value and field.value) or better:
+            chosen[key] = field
+    return [chosen[key] for key in order]
+
+
+def application_url(job_source: str, url: str) -> str:
+    """Ashby and Lever keep the form on a different path from the posting."""
+    if not url:
+        return url
+    trimmed = url.rstrip("/")
+    if job_source == "ashby" and not trimmed.endswith("/application"):
+        return trimmed + "/application"
+    if job_source == "lever" and not trimmed.endswith("/apply"):
+        return trimmed + "/apply"
+    return url
+
+
 def plan_from_questions(
     questions: list[dict[str, Any]],
     *,
@@ -78,8 +109,9 @@ def plan_from_questions(
     ats: str,
     profile: Profile,
     answers: list[AnswerEntry],
-    cover: str,
-    resume_path: str,
+        cover: str,
+        resume_path: str,
+        cover_path: str = "",
 ) -> ApplyPlan:
     """Map a public question payload (Greenhouse-style) onto a dry-run plan."""
     fields: list[FieldPlan] = []
@@ -101,13 +133,27 @@ def plan_from_questions(
             fields.append(FieldPlan(selector, label, kind, "review", None, "needs you", question=label))
             continue
         key = _profile_key(label)
-        if key == "resume" or "file" in kind:
+        if "file" in kind or key in {"resume", "cover"} and "file" in kind:
+            path = cover_path if key == "cover" or "cover" in label.casefold() else resume_path
+            fields.append(FieldPlan(selector, label, "file", "upload", path, "profile"))
+            continue
+        if key == "resume" or (key is None and "file" in kind and "cover" not in label.casefold()):
             fields.append(FieldPlan(selector, label, "file", "upload", resume_path, "profile"))
+            continue
+        if key == "cover" and "file" in kind:
+            fields.append(FieldPlan(selector, label, "file", "upload", cover_path or cover, "profile"))
             continue
         if key:
             value = _profile_value(profile, key, cover)
+            if options and value:
+                option = _option_match(value, options)
+                if option:
+                    fields.append(FieldPlan(selector, label, kind, "select", option, "profile"))
+                    continue
             if value:
                 fields.append(FieldPlan(selector, label, kind, "fill", value, "profile"))
+                continue
+            fields.append(FieldPlan(selector, label, kind, "review", None, "needs you", label))
             continue
         found = match_question(label, answers)
         if found is None:
@@ -123,6 +169,7 @@ def plan_from_questions(
             fields.append(FieldPlan(selector, label, kind, "select", option, "answer_bank", label, found.score))
             continue
         fields.append(FieldPlan(selector, label, kind, "fill", found.answer, "answer_bank", label, found.score))
+    fields = dedupe_fields(fields)
     return ApplyPlan(
         ats=ats,
         url=url,
@@ -153,13 +200,16 @@ def render_page(url: str, *, timeout_ms: int = 25000) -> tuple[str, bytes | None
         try:
             page = browser.new_page()
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-            page.wait_for_timeout(1200)
+            try:
+                page.wait_for_selector("input, textarea, select", timeout=8000)
+            except Exception:
+                pass
             html = page.content()
             challenge = detect_challenge(html)
-            if challenge:
-                return html, None, challenge
-            shot = page.screenshot(type="jpeg", quality=40)
-            return html, shot, None
+            # A captcha script stops submission. Fields already on the page are still read.
+            has_fields = "<input" in html.casefold() or "<textarea" in html.casefold()
+            shot = page.screenshot(type="jpeg", quality=40) if has_fields else None
+            return html, shot, challenge
         finally:
             browser.close()
 
