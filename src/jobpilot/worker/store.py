@@ -108,7 +108,8 @@ class Store:
               f.skills, f.experience, f.projects, f.education, f.locked,
               pref.titles, pref.locations, pref.remote, pref.salary_floor, pref.salary_currency,
               pref.seniority, pref.dealbreakers, pref.include_companies, pref.exclude_companies,
-              pref.daily_application_cap, pref.auto_apply, pref.max_years_required, pref.min_score
+              pref.daily_application_cap, pref.auto_apply, pref.max_years_required, pref.min_score,
+              pref.prepare_min_score
             from profiles p
             left join lateral (
               select * from profile_facts
@@ -150,6 +151,9 @@ class Store:
                 "auto_apply": row["auto_apply"],
                 "max_years_required": row["max_years_required"],
                 "min_score": float(row["min_score"]) if row["min_score"] is not None else 0.28,
+                "prepare_min_score": float(row["prepare_min_score"])
+                if row["prepare_min_score"] is not None
+                else 0.5,
             },
         }
         return profile_from_mapping(data, source_path=f"user:{user_id}")

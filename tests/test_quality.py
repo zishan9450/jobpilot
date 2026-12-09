@@ -70,6 +70,18 @@ def test_unknown_salary_is_not_a_rejection() -> None:
     assert salary_below_floor("Build pipelines in Python.", 1_200_000, "INR") is None
 
 
+def test_fertility_hra_is_not_a_salary() -> None:
+    text = "Fertility HRA (up to $10,000 per year)"
+    assert salary_tops(text) == []
+    assert salary_below_floor(text, 1_200_000, "INR") is None
+
+
+def test_monthly_salary_is_converted_before_the_floor() -> None:
+    text = "The estimated salary range for this position is estimated to be $10,000/month."
+    assert salary_tops(text) == [(120_000, "USD")]
+    assert salary_below_floor(text, 1_200_000, "INR") is None
+
+
 ELASTIC_DONATION = (
     "vacation days each year</li>\n"
     "<li>Increase your impact - We match up to $2000 (or local currency equivalent) "
@@ -222,6 +234,9 @@ def test_one_year_filters_leadership_and_downweights_senior() -> None:
         "Director of Data Engineering",
         "Lead Data Engineer",
         "Data Architect",
+        "Engineering Manager - Data API",
+        "Senior Manager, Data",
+        "Product Manager",
     ):
         result = prefilter(profile, _job(title, "Pune", "Python and SQL pipelines."), threshold=0.18)
         assert any("too senior" in item for item in result.dealbreakers), title
@@ -263,6 +278,12 @@ def test_title_gate_keeps_data_platform_and_drops_support() -> None:
     assert not title_fits(("Data Engineer",), "Support Engineer")
     assert not title_fits(("Data Engineer",), "Developer Relations")
     assert not title_fits(("Data Engineer",), "Engineering Productivity")
+    assert not title_fits(("Data Engineer",), "Engineering Manager - Data API")
+    assert not title_fits(("Data Engineer",), "Data Scientist III")
+    assert not title_fits(("Data Engineer",), "Finance and Strategy Data Analyst")
+    assert profile_from_mapping(
+        {"person": {"name": "Avery Shah", "email": "avery@example.com"}, "experience": []}
+    ).preferences.prepare_min_score == 0.5
     profile = _profile()
     support = prefilter(profile, _job("Support Engineer", "Pune", "Python and SQL."), threshold=0.18)
     assert support.label == "filtered"

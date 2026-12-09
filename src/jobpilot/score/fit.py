@@ -28,7 +28,16 @@ _GENERIC = frozenset(
 )
 # Hard filter under about four years. Sr, Senior, and SDE III are handled separately.
 _LEADERSHIP = re.compile(
-    r"(?i)\b(staff\+?|principal|distinguished|director|vice president|vp|head of|architect|lead)\b"
+    r"(?i)\b(staff\+?|principal|distinguished|director|vice president|vp|head of|architect|lead|"
+    r"product manager|senior manager|manager)\b"
+)
+_OFF_ROLE = frozenset(
+    {"manager", "scientist", "analyst", "recruiter", "support", "designer", "marketer", "relations", "productivity"}
+)
+_CLOSE_DATA = re.compile(
+    r"(?i)\b(data(?:\s+platform)?\s+engineer|analytics engineer|data platform|"
+    r"sde\b.{0,40}\bdata\b|data\b.{0,40}\bsde\b|"
+    r"software engineer\b.{0,40}\bdata\b|data\b.{0,40}\bsoftware engineer\b)"
 )
 _MILD_SENIOR = re.compile(r"(?i)(\bsr\.?\b|\bsenior\b|\bsde\s*(?:iii|3)\b|\bswe\s*(?:iii|3)\b)")
 _MONTHS = {
@@ -153,10 +162,10 @@ def remote_region_blocked(location: str, preferred: tuple[str, ...]) -> bool:
 
 
 def title_fits(targets: tuple[str, ...], job_title: str) -> bool:
-    """True when the posting is a target title or a close data/platform variant.
+    """True when the posting is a target title or a close data-engineering variant.
 
-    Sharing only the word "engineer" is not enough, so Support Engineer does not
-    match Data Engineer.
+    A shared word such as "data" or "engineer" is not enough, so Data Scientist,
+    Data Analyst, and Engineering Manager do not match Data Engineer.
     """
     if not targets:
         return True
@@ -164,21 +173,18 @@ def title_fits(targets: tuple[str, ...], job_title: str) -> bool:
     folded = job_title.casefold()
     for target in targets:
         wanted = set(tokens(target))
+        if any(word in job_tokens and word not in wanted for word in _OFF_ROLE):
+            continue
         distinctive = wanted - _GENERIC
-        if distinctive and distinctive <= job_tokens:
+        if distinctive and distinctive <= job_tokens and not distinctive <= {"data"}:
+            return True
+        if "data" in wanted and _CLOSE_DATA.search(folded):
             return True
         if not distinctive:
             from jobpilot.score.prefilter import title_score
 
             if title_score((target,), job_title) >= 0.99:
                 return True
-            continue
-        if "data" in wanted and "data" in job_tokens and any(
-            word in folded for word in ("engineer", "engineering", "platform", "analytics", "sde")
-        ):
-            return True
-        if "data" in wanted and "analytics" in job_tokens and "engineer" in folded:
-            return True
     return False
 
 

@@ -9,7 +9,7 @@ export default async function SettingsPage() {
   const { data: preferences } = await supabase
     .from("preferences")
     .select(
-      "titles, locations, remote, salary_floor, salary_currency, seniority, dealbreakers, exclude_companies, daily_application_cap, auto_apply, auto_submit, auto_submit_min_score, company_cooldown_days, ats_allowlist, pause_all, min_score",
+      "titles, locations, remote, salary_floor, salary_currency, seniority, dealbreakers, exclude_companies, daily_application_cap, auto_apply, auto_submit, auto_submit_min_score, company_cooldown_days, ats_allowlist, pause_all, min_score, prepare_min_score",
     )
     .single();
   let hint: string | null = null;
@@ -56,6 +56,7 @@ export default async function SettingsPage() {
             >,
             pause_all: preferences?.pause_all ?? false,
             min_score: Number(preferences?.min_score ?? 0.28),
+            prepare_min_score: Number(preferences?.prepare_min_score ?? 0.5),
           }}
         />
       </div>

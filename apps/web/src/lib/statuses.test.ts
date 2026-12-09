@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canApprove, canSubmit, dryRunHeadline } from "./statuses";
+import { canApprove, canSubmit, dryRunHeadline, manualNextStep } from "./statuses";
 import { factsSchema, preferencesSchema, splitList } from "./validation";
 
 describe("approval gates", () => {
@@ -19,6 +19,11 @@ describe("approval gates", () => {
   it("describes a dry run that did not submit", () => {
     expect(dryRunHeadline({ submitted: false, status: "dry_run" })).toMatch(/Nothing was submitted/);
     expect(dryRunHeadline(null)).toMatch(/No apply result/);
+  });
+
+  it("explains a manual application and the next step", () => {
+    expect(manualNextStep()).toMatch(/apply yourself/);
+    expect(dryRunHeadline({ submitted: false, status: "manual" })).toMatch(/apply yourself/);
   });
 });
 

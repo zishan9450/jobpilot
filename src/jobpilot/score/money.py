@@ -35,11 +35,14 @@ _PAY_LABEL = re.compile(
     r"per\s+hour|hourly|an\s+hour"
     r")\b"
 )
-_MONTHLY = re.compile(r"(?i)\b(per\s+month|monthly|a\s+month|p\.m\.)\b")
+_MONTHLY = re.compile(r"(?i)(/month|\bper\s+month\b|\bmonthly\b|\ba\s+month\b|\bp\.m\.)")
 _HOURLY = re.compile(r"(?i)\b(per\s+hour|hourly|an\s+hour|/hour)\b")
 _BENEFIT = re.compile(
-    r"(?i)(donation|volunteer|401\s*\(?k\)?|pension|salary sacrifice|wellness|"
-    r"learning budget|reimburs|match up to|snack|gym membership)"
+    r"(?i)(\bhra\b|fertility|stipend|wellness|401\s*\(?k\)?|donation|relocation|\bbonus\b|"
+    r"volunteer|pension|salary sacrifice|reimburs|match up to|snack|gym membership)"
+)
+_EXPLICIT_PAY = re.compile(
+    r"(?i)\b(base\s+(?:salary|pay|compensation)|(?:salary|compensation)\s+range|\bctc\b|lpa)\b"
 )
 _OFFER = re.compile(
     r"(?ix)"
@@ -139,12 +142,18 @@ def _plausible(amount: float, currency: str) -> bool:
     return usd is not None and usd >= 10_000
 
 
+def _benefit_amount(sentence: str, match: re.Match[str]) -> bool:
+    """Benefit figures are not pay, unless this amount sits in a base or range label."""
+    window = sentence[max(0, match.start() - 80) : match.end() + 40]
+    if not _BENEFIT.search(window):
+        return False
+    return _EXPLICIT_PAY.search(window) is None
+
+
 def _offer_top(match: re.Match[str], sentence: str) -> tuple[float, str] | None:
     if not match.group("cur1") and not match.group("cur2") and not match.group("u1") and not match.group("u2"):
         return None
-    window_start = max(0, match.start() - 48)
-    window = sentence[window_start : match.end() + 48]
-    if _BENEFIT.search(window):
+    if _benefit_amount(sentence, match):
         return None
     raw_a = match.group("a")
     if not raw_a or raw_a in {".", ""}:
@@ -183,7 +192,7 @@ def salary_tops(text: str) -> list[tuple[float, str]]:
     """
     found: list[tuple[float, str]] = []
     for sentence in _sentences(text):
-        if not _PAY_LABEL.search(sentence):
+        if not _PAY_LABEL.search(sentence) and not _MONTHLY.search(sentence):
             continue
         for match in _OFFER.finditer(sentence):
             parsed = _offer_top(match, sentence)

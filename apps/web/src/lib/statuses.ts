@@ -23,7 +23,7 @@ export const STATUS_LABEL: Record<string, string> = {
   offer: "Offer",
   rejected: "Rejected",
   needs_you: "Needs you",
-  manual: "Manual",
+  manual: "Apply yourself",
   withdrawn: "Withdrawn",
 };
 
@@ -38,6 +38,13 @@ export const USER_MOVES = [
   "manual",
   "withdrawn",
 ] as const;
+
+export function manualNextStep() {
+  return (
+    "Manual means Jobpilot will not submit this one. The site is not Greenhouse, Lever, or Ashby, " +
+    "or it asked for a login or a captcha. Open the posting and apply yourself."
+  );
+}
 
 export function canApprove(application: { status: string; validation_ok: boolean | null }) {
   return application.status === "prepared" && application.validation_ok === true;
@@ -61,6 +68,6 @@ export function dryRunHeadline(result: { submitted?: boolean; status?: string; b
   if (result.status === "needs_answers" || result.status === "needs_human") {
     return result.blocked_reason || "The worker stopped and left this for you.";
   }
-  if (result.status === "manual") return result.blocked_reason || "This ATS stays manual.";
+  if (result.status === "manual") return result.blocked_reason || manualNextStep();
   return "Dry run finished. Nothing was submitted.";
 }
