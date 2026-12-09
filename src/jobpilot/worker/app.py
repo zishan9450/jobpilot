@@ -19,6 +19,7 @@ from jobpilot.worker.settings import WorkerSettings, load_worker_settings
 from jobpilot.worker.store import Store, connect
 
 _secret_hits: dict[str, list[float]] = defaultdict(list)
+_jwks_clients: dict[str, object] = {}
 
 
 class SecretBody(BaseModel):
@@ -49,21 +50,51 @@ def _limit(user_id: str, maximum: int = 8, window: float = 3600) -> None:
     _secret_hits[user_id] = hits
 
 
+def _jwks_client(supabase_url: str):
+    """One cached JWKS client per project. Supabase signs access tokens with ES256."""
+    import jwt
+
+    url = supabase_url.rstrip("/") + "/auth/v1/.well-known/jwks.json"
+    client = _jwks_clients.get(url)
+    if client is None:
+        client = jwt.PyJWKClient(url)
+        _jwks_clients[url] = client
+    return client
+
+
 def _user_id(authorization: str | None, settings: WorkerSettings) -> str:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="missing bearer token")
-    if not settings.jwt_secret:
-        raise HTTPException(status_code=503, detail="SUPABASE_JWT_SECRET is not set")
     import jwt
 
     token = authorization.removeprefix("Bearer ").strip()
     try:
-        payload = jwt.decode(
-            token,
-            settings.jwt_secret,
-            algorithms=["HS256"],
-            audience="authenticated",
-        )
+        header = jwt.get_unverified_header(token)
+    except jwt.PyJWTError as exc:
+        raise HTTPException(status_code=401, detail="invalid token") from exc
+    algorithm = str(header.get("alg") or "")
+    try:
+        if algorithm in {"ES256", "RS256"}:
+            if not settings.supabase_url:
+                raise HTTPException(status_code=503, detail="SUPABASE_URL is not set")
+            signing_key = _jwks_client(settings.supabase_url).get_signing_key_from_jwt(token)
+            payload = jwt.decode(
+                token,
+                signing_key.key,
+                algorithms=["ES256", "RS256"],
+                audience="authenticated",
+            )
+        else:
+            if not settings.jwt_secret:
+                raise HTTPException(status_code=503, detail="SUPABASE_JWT_SECRET is not set")
+            payload = jwt.decode(
+                token,
+                settings.jwt_secret,
+                algorithms=["HS256"],
+                audience="authenticated",
+            )
+    except HTTPException:
+        raise
     except jwt.PyJWTError as exc:
         raise HTTPException(status_code=401, detail="invalid token") from exc
     subject = payload.get("sub")

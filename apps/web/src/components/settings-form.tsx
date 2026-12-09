@@ -130,8 +130,8 @@ export function SettingsForm({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ api_key: parsed.data.api_key }),
     });
-    const body = (await response.json()) as { hint?: string; error?: string };
-    if (!response.ok) setError(body.error ?? "Could not store the key");
+    const body = (await response.json()) as { hint?: string; error?: string; detail?: string };
+    if (!response.ok) setError(body.error ?? body.detail ?? "Could not store the key");
     else {
       setKeyHint(body.hint ?? null);
       setApiKey("");

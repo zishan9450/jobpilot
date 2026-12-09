@@ -73,8 +73,8 @@ export function StandingAnswersForm() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...form, relocate }),
     });
-    const body = (await response.json()) as { error?: string };
-    if (!response.ok) setError(body.error ?? "Could not save");
+    const body = (await response.json()) as { error?: string; detail?: string };
+    if (!response.ok) setError(body.error ?? body.detail ?? "Could not save");
     else setMessage("Saved. Sensitive answers are encrypted on the worker and are not sent to the model.");
   }
 
