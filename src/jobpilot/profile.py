@@ -149,7 +149,11 @@ def profile_from_mapping(data: Any, source_path: str = "") -> Profile:
     if not isinstance(person_raw, dict):
         raise ValueError("profile.person must be a mapping")
     links_raw = person_raw.get("links") or {}
-    links = {str(key): str(value) for key, value in links_raw.items()} if isinstance(links_raw, dict) else {}
+    links = (
+        {str(key).casefold(): str(value) for key, value in links_raw.items()}
+        if isinstance(links_raw, dict)
+        else {}
+    )
     person = Person(
         name=str(person_raw.get("name") or "").strip(),
         email=str(person_raw.get("email") or "").strip(),

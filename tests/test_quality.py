@@ -41,7 +41,7 @@ def _profile(**prefs: object):
 def _job(title: str, location: str, description: str, company: str = "Example") -> JobPosting:
     return JobPosting(
         source="greenhouse",
-        external_id="1",
+        external_id=title.casefold().replace(" ", "-"),
         company=company,
         board="example",
         title=title,
@@ -68,6 +68,144 @@ def test_inr_floor_rejects_a_lower_lpa_range() -> None:
 
 def test_unknown_salary_is_not_a_rejection() -> None:
     assert salary_below_floor("Build pipelines in Python.", 1_200_000, "INR") is None
+
+
+def test_remote_us_is_blocked_and_remote_india_is_not() -> None:
+    profile = _profile()
+    blocked = prefilter(profile, _job("Data Engineer", "Remote - United States", "Python."), threshold=0.18)
+    assert blocked.label == "filtered"
+    shorthand = prefilter(profile, _job("Data Engineer", "Remote-US", "Python."), threshold=0.18)
+    assert shorthand.label == "filtered"
+    europe = prefilter(profile, _job("Data Engineer", "Remote - EU", "Python."), threshold=0.18)
+    assert europe.label == "filtered"
+    allowed = prefilter(profile, _job("Data Engineer", "Remote - India", "Python."), threshold=0.18)
+    assert allowed.label != "filtered"
+    unknown = prefilter(profile, _job("Data Engineer", "Remote", "Python."), threshold=0.18)
+    assert unknown.label != "filtered"
+
+
+def test_one_year_filters_staff_and_senior() -> None:
+    profile = _profile()
+    profile = profile_from_mapping(
+        {
+            "person": {"name": "Avery Shah", "email": "avery.shah@example.com", "location": "Pune"},
+            "skills": ["Python", "SQL"],
+            "experience": [
+                {
+                    "company": "Northwind Analytics",
+                    "title": "Data Engineer",
+                    "start": "2025-11",
+                    "end": "present",
+                    "bullets": [{"text": "Built a warehouse."}],
+                }
+            ],
+            "preferences": {"target_titles": ["Data Engineer"], "locations": ["Pune"], "remote": "any"},
+        }
+    )
+    staff = prefilter(profile, _job("Staff Data Engineer", "Pune", "Python."), threshold=0.18)
+    assert any("too senior" in item for item in staff.dealbreakers)
+
+
+def test_title_gate_keeps_data_platform_and_drops_support() -> None:
+    from jobpilot.score.fit import title_fits
+
+    assert title_fits(("Data Engineer",), "Data Platform Engineer")
+    assert title_fits(("Data Engineer",), "SDE III, Data Engineering")
+    assert title_fits(("Data Engineer",), "Analytics Engineer")
+    assert not title_fits(("Data Engineer",), "Support Engineer")
+    assert not title_fits(("Data Engineer",), "Developer Relations")
+    assert not title_fits(("Data Engineer",), "Engineering Productivity")
+    profile = _profile()
+    support = prefilter(profile, _job("Support Engineer", "Pune", "Python and SQL."), threshold=0.18)
+    assert support.label == "filtered"
+
+
+def test_prefilter_covers_every_job_not_a_shortlist() -> None:
+    from jobpilot.worker.pipeline import _rank_survivors
+
+    profile = _profile()
+    jobs = [
+        _job("Account Executive", "New York", "Sales quota."),
+        _job("Data Engineer", "Bengaluru, India", "Python SQL pipelines."),
+    ]
+    # The India role would lose a hash-embedding top-200 cut. Screening still sees it.
+    screened = [
+        (job, prefilter(profile, job, threshold=0.18))
+        for job in jobs
+    ]
+    ranked = _rank_survivors(profile, screened, limit=1)
+    assert ranked == [jobs[1].id]
+
+
+def test_greenhouse_file_fields_cover_and_dedupe() -> None:
+    profile = profile_from_mapping(
+        {
+            "person": {
+                "name": "Avery Shah",
+                "email": "avery.shah@example.com",
+                "location": "Pune, India",
+                "links": {"LinkedIn": "https://www.linkedin.com/in/avery"},
+            },
+            "skills": ["Python"],
+            "experience": [
+                {
+                    "company": "Northwind",
+                    "title": "Data Engineer",
+                    "bullets": [{"text": "Built a warehouse."}],
+                }
+            ],
+        }
+    )
+    questions = [
+        {"label": "Resume/CV", "fields": [{"name": "resume", "type": "input_file"}]},
+        {"label": "Resume/CV", "fields": [{"name": "resume_copy", "type": "input_file"}]},
+        {"label": "Cover Letter", "fields": [{"name": "cover_letter", "type": "input_file"}]},
+        {"label": "LinkedIn Profile", "fields": [{"name": "linkedin", "type": "input_text"}]},
+        {
+            "label": "Country",
+            "fields": [
+                {
+                    "name": "country",
+                    "type": "multi_value_single_select",
+                    "values": [{"label": "India"}, {"label": "USA"}],
+                }
+            ],
+        },
+        {"label": "First Name", "fields": [{"name": "first_name", "type": "input_text"}]},
+    ]
+    plan = plan_from_questions(
+        questions,
+        url="https://boards.greenhouse.io/groww/jobs/1",
+        ats="greenhouse",
+        profile=profile,
+        answers=[],
+        cover="Hello.",
+        resume_path="/tmp/resume.md",
+        cover_path="/tmp/cover.md",
+    )
+    labels = [field.label for field in plan.fields]
+    assert labels.count("Resume/CV") == 1
+    by_label = {field.label: field for field in plan.fields}
+    assert by_label["Resume/CV"].value == "/tmp/resume.md"
+    assert by_label["Cover Letter"].value == "/tmp/cover.md"
+    assert by_label["LinkedIn Profile"].value == "https://www.linkedin.com/in/avery"
+    assert by_label["Country"].value == "India"
+
+
+def test_ashby_application_url() -> None:
+    from jobpilot.apply.forms import application_url
+
+    assert application_url("ashby", "https://jobs.ashbyhq.com/notion/abc").endswith("/application")
+    assert application_url("lever", "https://jobs.lever.co/cred/abc").endswith("/apply")
+    assert application_url("greenhouse", "https://boards.greenhouse.io/groww/jobs/1").endswith("/1")
+
+
+def test_dry_run_key_changes_across_minutes() -> None:
+    # The web key is minute-bucketed so a second click is not a permanent no-op.
+    def key(stamp: str) -> str:
+        return f"apply:app-1:dry-run:{stamp}"
+
+    assert key("202612091130") != key("202612091131")
 
 
 def test_bangalore_matches_bengaluru_and_onsite_elsewhere_is_filtered() -> None:

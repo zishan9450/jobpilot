@@ -170,6 +170,40 @@ class Store:
             (vector_literal(values), user_id),
         )
 
+    def jobs_for_scoring(self, user_id: str, *, rescore: bool) -> list[JobPosting]:
+        """Every stored posting. The cheap prefilter runs on this full set."""
+        if rescore:
+            rows = self.conn.execute("select * from jobs").fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                select jobs.* from jobs
+                where not exists (
+                  select 1 from user_job_matches m
+                  where m.user_id = %s and m.job_id = jobs.id
+                )
+                """,
+                (user_id,),
+            ).fetchall()
+        return [_job(row) for row in rows]
+
+    def fresh_boards(self, hours: int = 6) -> set[str]:
+        rows = self.conn.execute(
+            """
+            select board from jobs
+            group by board
+            having max(discovered_at) > clock_timestamp() - make_interval(hours => %s)
+            """,
+            (hours,),
+        ).fetchall()
+        return {str(row["board"]) for row in rows if row["board"]}
+
+    def touch_lock(self, queue_id: str) -> None:
+        self.conn.execute(
+            "update work_queue set locked_at = clock_timestamp(), updated_at = clock_timestamp() where id = %s",
+            (queue_id,),
+        )
+
     def shortlist_jobs(
         self,
         user_id: str,
@@ -583,7 +617,7 @@ class Store:
             set status = 'queued', locked_at = null, updated_at = clock_timestamp(),
                 run_after = clock_timestamp() + interval '30 seconds'
             where status = 'running'
-              and locked_at < clock_timestamp() - interval '15 minutes'
+              and locked_at < clock_timestamp() - interval '45 minutes'
               and attempts < max_attempts
             """
         )

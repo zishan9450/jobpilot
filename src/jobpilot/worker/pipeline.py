@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,8 @@ import httpx
 from jobpilot.answers.bank import AnswerEntry
 from jobpilot.apply.detect import detect_ats
 from jobpilot.apply.forms import (
+    application_url,
+    dedupe_fields,
     fetch_greenhouse_questions,
     injection_note,
     plan_from_questions,
@@ -19,12 +22,18 @@ from jobpilot.apply.forms import (
     render_page,
     screenshot_b64,
 )
-from jobpilot.apply.runner import SUBMIT_PHRASE, apply_html, build_plan
+from jobpilot.apply.runner import SUBMIT_PHRASE, MemoryFiller, apply_html, execute_plan
 from jobpilot.config import CompanySource, FeedSource, ProviderSettings
+from jobpilot.discover.ashby import ashby_url, parse_ashby
+from jobpilot.discover.greenhouse import greenhouse_url, parse_greenhouse
+from jobpilot.discover.http import HttpxClient
+from jobpilot.discover.lever import lever_url, parse_lever
 from jobpilot.discover.pipeline import catalog_rank, discover
 from jobpilot.models import JobPosting
 from jobpilot.profile import Profile
-from jobpilot.score.prefilter import hash_embed, profile_text
+from jobpilot.score.fit import title_fits
+from jobpilot.score.places import location_hits
+from jobpilot.score.prefilter import hash_embed, profile_text, title_score
 from jobpilot.score.providers import LLMProvider, build_provider
 from jobpilot.score.rank import score_job
 from jobpilot.tailor.pipeline import tailor_job
@@ -102,7 +111,35 @@ def charge(store: Store, user_id: str, provider: Metered | None, source: str) ->
     store.add_usage(user_id, tokens, provider.calls)
 
 
-def run_discover(store: Store, settings: WorkerSettings, client: Any | None = None) -> dict[str, int]:
+def _fetch_board(
+    company: CompanySource, limit: int, user_agent: str
+) -> tuple[CompanySource, list[JobPosting], str | None]:
+    http = HttpxClient(user_agent)
+    try:
+        if company.ats == "greenhouse":
+            postings = parse_greenhouse(http.get_json(greenhouse_url(company.board)), company)
+        elif company.ats == "lever":
+            postings = parse_lever(http.get_json(lever_url(company.board)), company)
+        elif company.ats == "ashby":
+            postings = parse_ashby(http.get_json(ashby_url(company.board)), company)
+        else:
+            raise ValueError(f"unknown ats {company.ats}")
+        from jobpilot.discover.pipeline import _prefer
+
+        return company, _prefer(postings, limit, None, catalog_rank), None
+    except Exception as exc:
+        return company, [], f"{type(exc).__name__}: {exc}"
+    finally:
+        http.close()
+
+
+def run_discover(
+    store: Store,
+    settings: WorkerSettings,
+    client: Any | None = None,
+    *,
+    queue_id: str | None = None,
+) -> dict[str, int]:
     companies: list[CompanySource] = []
     feeds: list[FeedSource] = []
     for source in store.list_sources():
@@ -119,22 +156,73 @@ def run_discover(store: Store, settings: WorkerSettings, client: Any | None = No
                     options=options,
                 )
             )
-    view = SimpleNamespace(
-        companies=tuple(companies),
-        feeds=tuple(feeds),
-        discover_delay=settings.discover_delay,
-        user_agent=settings.user_agent,
-    )
-    stats = discover(
-        view,
-        _Catalog(store),
-        limit=settings.discover_limit,
-        client=client,
-        rank=catalog_rank,
-    )
+    if client is not None:
+        view = SimpleNamespace(
+            companies=tuple(companies),
+            feeds=tuple(feeds),
+            discover_delay=settings.discover_delay,
+            user_agent=settings.user_agent,
+        )
+        stats = discover(view, _Catalog(store), limit=settings.discover_limit, client=client, rank=catalog_rank)
+        store.mark_schedule("discover")
+        return {"sources": len(stats.sources), "inserted": stats.inserted}
+
+    fresh = store.fresh_boards(6)
+    pending = [company for company in companies if company.board not in fresh]
+    inserted = 0
+    catalog = _Catalog(store)
+
+    def beat() -> None:
+        if queue_id:
+            store.touch_lock(queue_id)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [
+            pool.submit(_fetch_board, company, settings.discover_limit, settings.user_agent)
+            for company in pending
+        ]
+        for future in as_completed(futures):
+            company, postings, error = future.result()
+            beat()
+            if error:
+                log_event("discover.source_failed", source=company.name, error=error)
+                continue
+            for posting in postings:
+                if catalog.upsert_job(posting) == "inserted":
+                    inserted += 1
+    if feeds:
+        view = SimpleNamespace(
+            companies=(),
+            feeds=tuple(feeds),
+            discover_delay=0,
+            user_agent=settings.user_agent,
+        )
+        feed_stats = discover(view, catalog, limit=settings.discover_limit, rank=catalog_rank)
+        inserted += feed_stats.inserted
+    beat()
     store.mark_schedule("discover")
-    log_event("discover.done", sources=len(stats.sources), inserted=stats.inserted)
-    return {"sources": len(stats.sources), "inserted": stats.inserted}
+    log_event("discover.done", sources=len(pending), inserted=inserted, skipped=len(companies) - len(pending))
+    return {"sources": len(pending), "inserted": inserted}
+
+
+def _rank_survivors(profile: Profile, preliminary: list[tuple[JobPosting, Any]], limit: int) -> list[str]:
+    """Title and city first, then score. The caller already ran the cheap prefilter on every job."""
+    survivors = [item for item in preliminary if item[1].label not in {"reject", "filtered"}]
+    def _score_value(record: Any) -> float:
+        value = getattr(record, "final_score", None)
+        if value is None:
+            value = getattr(record, "score", 0.0)
+        return float(value)
+
+    survivors.sort(
+        key=lambda item: (
+            title_score(profile.preferences.target_titles, item[0].title),
+            1 if location_hits(profile.preferences.locations, f"{item[0].location}\n{item[0].title}") else 0,
+            _score_value(item[1]),
+        ),
+        reverse=True,
+    )
+    return [job.id for job, _record in survivors[:limit]]
 
 
 def score_user(
@@ -151,18 +239,13 @@ def score_user(
         rescore = store.preferences_newer_than_scores(user_id)
     embedding = hash_embed(profile_text(profile))
     store.save_profile_embedding(user_id, embedding)
-    jobs = store.shortlist_jobs(user_id, embedding, limit=200, rescore=rescore)
+    jobs = store.jobs_for_scoring(user_id, rescore=rescore)
     provider, source = provider_for(store, user_id, settings)
     scored = 0
     preliminary = [
         (job, score_job(profile, job, threshold=settings.prefilter_threshold, provider=None)) for job in jobs
     ]
-    ranked_ids = [
-        job.id
-        for job, record in sorted(preliminary, key=lambda item: item[1].final_score, reverse=True)
-        if record.label not in {"reject", "filtered"}
-    ]
-    llm_ids = set(ranked_ids[: settings.llm_shortlist])
+    llm_ids = set(_rank_survivors(profile, preliminary, settings.llm_shortlist))
     try:
         for job, record in preliminary:
             if provider is not None and job.id in llm_ids:
@@ -220,6 +303,48 @@ def _fetch_html(url: str, settings: WorkerSettings) -> str:
         return ""
 
 
+def _attach_render(
+    job: JobPosting,
+    plan: Any,
+    notes: dict[str, Any],
+    profile: Profile,
+    answers: list[AnswerEntry],
+    cover: str,
+    resume_path: str,
+) -> Any:
+    """Open the real application URL for a screenshot, and for fields when the API had none."""
+    target = application_url(job.source, job.url)
+    if not target:
+        return plan
+    try:
+        rendered, shot, challenge = render_page(target)
+    except Exception as exc:
+        log_event("form.browser_failed", job_id=job.id, error=type(exc).__name__)
+        return plan
+    page_note = injection_note(rendered)
+    if page_note:
+        notes["prompt_injection"] = notes.get("prompt_injection") or page_note
+    encoded = screenshot_b64(shot)
+    if encoded:
+        notes["screenshot_jpeg"] = encoded
+    if len(plan.fields) < 2:
+        plan, _execution = apply_html(
+            rendered,
+            url=target,
+            profile=profile,
+            answers=answers,
+            cover=cover,
+            resume_path=resume_path,
+            mode="dry-run",
+        )
+        plan.fields = dedupe_fields(plan.fields)
+        notes["form_source"] = "playwright"
+    if challenge:
+        notes["human_challenge"] = challenge
+        plan.human_challenge = plan.human_challenge or challenge
+    return plan
+
+
 def _form_plan(
     job: JobPosting,
     profile: Profile,
@@ -227,25 +352,19 @@ def _form_plan(
     *,
     cover: str,
     resume_path: str,
+    cover_path: str,
     html: str,
     settings: WorkerSettings,
+    render: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     """Build a field plan from a public API, saved HTML, or headless Chromium.
 
-    Never clicks submit. A captcha stops the render.
+    Never clicks submit. A captcha stops the render but keeps API fields.
     """
-    plan, _execution = apply_html(
-        html,
-        url=job.url or "https://example.invalid/apply",
-        profile=profile,
-        answers=answers,
-        cover=cover,
-        resume_path=resume_path,
-        mode="dry-run",
-    )
     notes: dict[str, Any] = {}
     injection = injection_note(html)
-    if job.source == "greenhouse" and job.board and job.external_id and len(plan.fields) < 2:
+    plan = None
+    if job.source == "greenhouse" and job.board and job.external_id:
         try:
             from jobpilot.discover.http import HttpxClient
 
@@ -255,54 +374,37 @@ def _form_plan(
             finally:
                 client.close()
             if questions:
-                plan = redact_sensitive(
-                    plan_from_questions(
-                        questions,
-                        url=job.url,
-                        ats="greenhouse",
-                        profile=profile,
-                        answers=answers,
-                        cover=cover,
-                        resume_path=resume_path,
-                    )
-                )
-                notes["form_source"] = "greenhouse_questions"
-        except Exception as exc:
-            log_event("form.api_failed", job_id=job.id, error=type(exc).__name__)
-    if not plan.fields and not plan.human_challenge and job.url:
-        try:
-            rendered, shot, challenge = render_page(job.url)
-            page_note = injection_note(rendered)
-            injection = injection or page_note
-            if challenge:
-                plan = redact_sensitive(
-                    build_plan(
-                        rendered,
-                        url=job.url,
-                        profile=profile,
-                        answers=answers,
-                        cover=cover,
-                        resume_path=resume_path,
-                    )
-                )
-            else:
-                plan, _execution = apply_html(
-                    rendered,
+                plan = plan_from_questions(
+                    questions,
                     url=job.url,
+                    ats="greenhouse",
                     profile=profile,
                     answers=answers,
                     cover=cover,
                     resume_path=resume_path,
-                    mode="dry-run",
+                    cover_path=cover_path,
                 )
-            encoded = screenshot_b64(shot)
-            if encoded:
-                notes["screenshot_jpeg"] = encoded
-            notes["form_source"] = notes.get("form_source") or "playwright"
+                notes["form_source"] = "greenhouse_questions"
         except Exception as exc:
-            log_event("form.browser_failed", job_id=job.id, error=type(exc).__name__)
+            log_event("form.api_failed", job_id=job.id, error=type(exc).__name__)
+    if plan is None or len(plan.fields) < 2:
+        plan, _execution = apply_html(
+            html,
+            url=application_url(job.source, job.url) or job.url or "https://example.invalid/apply",
+            profile=profile,
+            answers=answers,
+            cover=cover,
+            resume_path=resume_path,
+            mode="dry-run",
+        )
+        plan.fields = dedupe_fields(plan.fields)
+        notes.setdefault("form_source", "html")
+    else:
+        plan = redact_sensitive(plan)
+    if render and job.url:
+        plan = _attach_render(job, plan, notes, profile, answers, cover, resume_path)
     if injection:
-        notes["prompt_injection"] = injection
+        notes["prompt_injection"] = notes.get("prompt_injection") or injection
     return plan, notes
 
 
@@ -326,14 +428,20 @@ def prepare_application(
         return None
     page = html if html is not None else _fetch_html(job.url, settings)
     answers = _answers(store, user_id)
+    cover_file = Path(record.cover_path) if record.cover_path else output / "cover.md"
+    if record.cover_note and not cover_file.exists():
+        cover_file.parent.mkdir(parents=True, exist_ok=True)
+        cover_file.write_text(record.cover_note, encoding="utf-8")
     plan, extra = _form_plan(
         job,
         profile,
         answers,
         cover=record.cover_note,
         resume_path=record.resume_path,
+        cover_path=str(cover_file),
         html=page,
         settings=settings,
+        render=html is None,
     )
     review = _review_payload(plan)
     review.update(extra)
@@ -365,7 +473,11 @@ def prepare_top(store: Store, user_id: str, settings: WorkerSettings) -> int:
     if profile is None:
         return 0
     provider, source = provider_for(store, user_id, settings)
-    jobs = store.matches_to_prepare(user_id, profile.preferences.min_score, settings.prepare_limit)
+    jobs = [
+        job
+        for job in store.matches_to_prepare(user_id, profile.preferences.min_score, settings.prepare_limit * 5)
+        if title_fits(profile.preferences.target_titles, job.title)
+    ][: settings.prepare_limit]
     made = 0
     try:
         for job in jobs:
@@ -464,23 +576,44 @@ def run_apply(
             wanted = "dry-run"
     confirm = SUBMIT_PHRASE if wanted == "submit" else None
     detection = detect_ats(url or "", page)
+    destination = Path("data/tailored") / user_id / safe_id(application["job_id"] or application_id)
+    destination.mkdir(parents=True, exist_ok=True)
     resume_path = ""
     if application["resume_md"]:
-        destination = Path("data/tailored") / user_id / safe_id(application["job_id"] or application_id)
-        destination.mkdir(parents=True, exist_ok=True)
         resume_file = destination / "resume.md"
         resume_file.write_text(application["resume_md"], encoding="utf-8")
         resume_path = str(resume_file)
-    plan, execution = apply_html(
-        page,
-        url=url or "https://example.invalid/apply",
-        profile=profile,
-        answers=_answers(store, user_id),
+    cover_path = ""
+    if application["cover_note"]:
+        cover_file = destination / "cover.md"
+        cover_file.write_text(application["cover_note"], encoding="utf-8")
+        cover_path = str(cover_file)
+    if job is None:
+        job = JobPosting(
+            source=application["ats"] or "manual",
+            external_id=application_id,
+            company=application["company"],
+            board="",
+            title=application["title"],
+            location="",
+            remote=None,
+            url=url,
+            description="",
+            department="",
+            posted_at=None,
+        )
+    plan, extra = _form_plan(
+        job,
+        profile,
+        _answers(store, user_id),
         cover=application["cover_note"] or "",
         resume_path=resume_path,
-        mode=wanted,
-        confirm=confirm,
+        cover_path=cover_path,
+        html=page,
+        settings=settings,
+        render=html is None and wanted != "submit",
     )
+    execution = execute_plan(plan, MemoryFiller(), mode=wanted, confirm=confirm)
     live_ok = wanted == "submit" and (detection.supported or plan.supported) and not detection.challenge
     if live_ok and not plan.unknown_questions:
         try:
@@ -530,7 +663,13 @@ def run_apply(
     else:
         execution_status = execution.status
     status = product_status(execution_status, current=str(application["status"]))
-    review = _review_payload(plan, execution)
+    previous = application["review"] if isinstance(application["review"], dict) else {}
+    review = {**previous, **_review_payload(plan, execution)}
+    for key in ("screenshot_jpeg", "form_source", "prompt_injection", "human_challenge"):
+        if extra.get(key):
+            review[key] = extra[key]
+        elif previous.get(key):
+            review[key] = previous[key]
     store.record_apply(
         user_id,
         application_id,

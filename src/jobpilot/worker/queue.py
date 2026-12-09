@@ -32,7 +32,7 @@ def dispatch(store: Store, settings: WorkerSettings, row: dict) -> None:
     payload = row["payload"] if isinstance(row["payload"], dict) else {}
     store.actor()
     if kind == "discover":
-        run_discover(store, settings)
+        run_discover(store, settings, queue_id=str(row["id"]))
         if user_id is None:
             for ready in store.ready_users():
                 store.enqueue("refresh", ready, {}, f"refresh:{ready}:{_day()}")
