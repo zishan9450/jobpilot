@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { enqueueWork } from "@/lib/enqueue";
-import { canApprove, canSubmit, dryRunHeadline } from "@/lib/statuses";
+import { canApprove, canSubmit, dryRunHeadline, manualNextStep } from "@/lib/statuses";
 import { createClient } from "@/lib/supabase/client";
 import { minuteKey } from "@/lib/utils";
 
@@ -98,6 +98,7 @@ export function ApplicationReview({
   return (
     <div className="space-y-4">
       <p className="text-sm">{dryRunHeadline(application.apply_result)}</p>
+      {application.status === "manual" ? <p className="text-sm">{manualNextStep()}</p> : null}
       {application.review?.hold_reason ? (
         <p className="text-sm text-muted-foreground">Why not submitted: {application.review.hold_reason}</p>
       ) : null}

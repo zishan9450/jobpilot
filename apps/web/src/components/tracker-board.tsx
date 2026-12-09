@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { STATUS_LABEL, TRACKER_STATUSES, USER_MOVES } from "@/lib/statuses";
+import { STATUS_LABEL, TRACKER_STATUSES, USER_MOVES, manualNextStep } from "@/lib/statuses";
 import { createClient } from "@/lib/supabase/client";
 import { manualApplicationSchema } from "@/lib/validation";
 
@@ -91,6 +91,7 @@ export function TrackerBoard({ userId, cards }: { userId: string; cards: Tracker
                       {card.title}
                     </Link>
                     <p className="text-muted-foreground">{card.company}</p>
+                    {card.status === "manual" ? <p className="mt-1 text-xs">{manualNextStep()}</p> : null}
                     {card.review?.hold_reason ? (
                       <p className="mt-1 text-xs text-muted-foreground">Why not submitted: {card.review.hold_reason}</p>
                     ) : null}

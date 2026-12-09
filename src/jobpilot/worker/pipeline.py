@@ -510,7 +510,9 @@ def prepare_top(store: Store, user_id: str, settings: WorkerSettings) -> int:
     provider, source = provider_for(store, user_id, settings)
     jobs = [
         job
-        for job in store.matches_to_prepare(user_id, profile.preferences.min_score, settings.prepare_limit * 5)
+        for job in store.matches_to_prepare(
+            user_id, profile.preferences.prepare_min_score, settings.prepare_limit * 5
+        )
         if title_fits(profile.preferences.target_titles, job.title)
     ][: settings.prepare_limit]
     made = 0
@@ -648,8 +650,6 @@ def _maybe_auto_apply(store: Store, user_id: str, application_id: str, settings:
             {"application_id": application_id, "mode": "dry-run", "source": "auto"},
             f"apply:{application_id}:dry-run",
         )
-    if not flags.get("auto_submit"):
-        return
     allowed, reason = _submit_decision(store, user_id, application, settings, source="auto", page="")
     if not allowed:
         _remember_hold(store, user_id, application, reason)

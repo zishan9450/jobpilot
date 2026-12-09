@@ -64,6 +64,7 @@ class Preferences:
     dealbreakers: tuple[str, ...]
     max_years_required: int | None
     min_score: float
+    prepare_min_score: float = 0.5
     salary_floor: int | None = None
     salary_currency: str = "USD"
     include_companies: tuple[str, ...] = ()
@@ -220,6 +221,7 @@ def profile_from_mapping(data: Any, source_path: str = "") -> Profile:
         dealbreakers=_as_str_tuple(prefs_raw.get("dealbreakers")),
         max_years_required=int(max_years) if max_years is not None else None,
         min_score=float(prefs_raw.get("min_score") or 0.28),
+        prepare_min_score=float(prefs_raw.get("prepare_min_score") or 0.5),
         salary_floor=int(salary) if salary not in (None, "") else None,
         salary_currency=str(prefs_raw.get("salary_currency") or "USD"),
         include_companies=_as_str_tuple(prefs_raw.get("include_companies")),

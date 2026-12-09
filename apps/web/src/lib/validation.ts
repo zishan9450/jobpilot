@@ -63,6 +63,7 @@ export const preferencesSchema = z.object({
   pause_all: z.boolean().default(false),
   max_years_required: z.number().int().min(0).max(40).nullable(),
   min_score: z.number().min(0).max(1),
+  prepare_min_score: z.number().min(0).max(1).default(0.5),
   notify_email: z.boolean(),
 });
 

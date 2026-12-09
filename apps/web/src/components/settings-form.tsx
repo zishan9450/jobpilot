@@ -34,6 +34,7 @@ export function SettingsForm({
     ats_allowlist: Array<"greenhouse" | "ashby" | "lever">;
     pause_all: boolean;
     min_score: number;
+    prepare_min_score: number;
   };
   notifyEmail: boolean;
   hint: string | null;
@@ -46,6 +47,7 @@ export function SettingsForm({
   const [autoApply, setAutoApply] = useState(preferences.auto_apply);
   const [autoSubmit, setAutoSubmit] = useState(preferences.auto_submit);
   const [submitScore, setSubmitScore] = useState(preferences.auto_submit_min_score);
+  const [prepareScore, setPrepareScore] = useState(preferences.prepare_min_score);
   const [cooldown, setCooldown] = useState(preferences.company_cooldown_days);
   const [pauseAll, setPauseAll] = useState(preferences.pause_all);
   const [allowlist, setAllowlist] = useState(preferences.ats_allowlist);
@@ -77,6 +79,7 @@ export function SettingsForm({
       pause_all: pauseAll,
       max_years_required: null,
       min_score: preferences.min_score,
+      prepare_min_score: prepareScore,
       notify_email: notify,
     });
     if (!parsed.success) {
@@ -95,6 +98,7 @@ export function SettingsForm({
         company_cooldown_days: parsed.data.company_cooldown_days,
         ats_allowlist: parsed.data.ats_allowlist,
         pause_all: parsed.data.pause_all,
+        prepare_min_score: parsed.data.prepare_min_score,
         salary_floor: parsed.data.salary_floor,
         salary_currency: parsed.data.salary_currency,
         seniority: parsed.data.seniority,
@@ -188,6 +192,15 @@ export function SettingsForm({
           <input type="checkbox" checked={internships} onChange={(event) => setInternships(event.target.checked)} />
           Include internships
         </label>
+        <Label>Only prepare matches at or above</Label>
+        <Input
+          type="number"
+          min={0}
+          max={1}
+          step={0.01}
+          value={prepareScore}
+          onChange={(event) => setPrepareScore(Number(event.target.value))}
+        />
         <Label>Daily cap</Label>
         <Input type="number" min={1} max={25} value={cap} onChange={(event) => setCap(Number(event.target.value))} />
         <label className="flex items-center gap-2 text-sm">

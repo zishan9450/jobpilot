@@ -33,6 +33,8 @@ def decide(ctx: SubmitContext) -> tuple[bool, str]:
         return False, "this job was already submitted and will not be sent again"
     if ctx.pause_all:
         return False, "pause all is on"
+    if ctx.source == "auto" and not ctx.policy_on:
+        return False, "auto-submit is off"
     if not ctx.global_live:
         return False, "live submit is off"
     if ctx.challenge:
@@ -49,8 +51,6 @@ def decide(ctx: SubmitContext) -> tuple[bool, str]:
         if ctx.ats not in {"greenhouse", "ashby", "lever"}:
             return False, "this ATS stays manual"
         return True, ""
-    if not ctx.policy_on:
-        return False, "auto-submit is off"
     if ctx.label not in {"strong", "partial"}:
         return False, f"verdict {ctx.label or 'unknown'} is not strong or partial"
     if ctx.score + 1e-9 < ctx.min_score:

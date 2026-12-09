@@ -81,6 +81,15 @@ def test_every_auto_submit_gate() -> None:
         assert expected in reason, name
 
 
+def test_hold_reason_names_auto_submit_off_and_live_submit_off() -> None:
+    off, auto_reason = decide(_ctx(policy_on=False, global_live=False))
+    live, live_reason = decide(_ctx(policy_on=True, global_live=False))
+    assert off is False
+    assert auto_reason == "auto-submit is off"
+    assert live is False
+    assert live_reason == "live submit is off"
+
+
 def test_partial_at_the_threshold_can_submit() -> None:
     assert decide(_ctx(label="partial", score=0.70))[0] is True
     assert decide(_ctx(label="partial", score=0.69))[0] is False
