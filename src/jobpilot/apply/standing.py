@@ -6,6 +6,8 @@ import json
 import re
 from dataclasses import dataclass, field
 
+from jobpilot.profile import Profile
+
 _EXPECTED = re.compile(r"(?i)\b(expected|desired|target)\b")
 _CTC = re.compile(r"(?i)\b(ctc|salary|compensation|\bpay\b|package)\b")
 _NOTICE = re.compile(r"(?i)\bnotice\b")
@@ -24,6 +26,17 @@ _SENSITIVE = re.compile(
 _LINKEDIN = re.compile(r"(?i)\blinkedin\b")
 _GITHUB = re.compile(r"(?i)\b(github|git hub)\b")
 _PORTFOLIO = re.compile(r"(?i)\b(portfolio|personal site|website)\b")
+_NAUKRI = re.compile(r"(?i)\bnaukri\b")
+_OTHER_URL = re.compile(r"(?i)\bother\s+url\b|\bother website\b")
+_COMPANY = re.compile(
+    r"(?i)(current company|current employer|most recently worked|recently worked at|"
+    r"current or previous employer|where have you most recently worked)"
+)
+_TITLE = re.compile(r"(?i)(current title|current or previous job title|job title)")
+_OFFICE = re.compile(
+    r"(?i)(office attendance|in-person|in person|anchor day|"
+    r"work(?:ing)? from (?:the |our |one of our )?offices?|able to work from)"
+)
 
 
 @dataclass
@@ -33,6 +46,9 @@ class StandingAnswers:
     relocate: dict[str, bool] = field(default_factory=dict)
     pronouns: str = ""
     years_experience: str = ""
+    current_company: str = ""
+    current_title: str = ""
+    work_from_office_ok: str = ""
     current_ctc: str = ""
     expected_ctc: str = ""
     ctc_currency: str = "INR"
@@ -62,6 +78,9 @@ class StandingAnswers:
         pronouns: str,
         years_experience: str,
         sensitive: dict[str, object] | None,
+        current_company: str = "",
+        current_title: str = "",
+        work_from_office_ok: str = "",
     ) -> StandingAnswers:
         raw = sensitive or {}
         demographic = raw.get("demographic") if isinstance(raw.get("demographic"), dict) else {}
@@ -72,6 +91,9 @@ class StandingAnswers:
             relocate={str(key): bool(value) for key, value in cities.items()},
             pronouns=pronouns or "",
             years_experience=str(years_experience or ""),
+            current_company=current_company or "",
+            current_title=current_title or "",
+            work_from_office_ok=work_from_office_ok or "",
             current_ctc=str(raw.get("current_ctc") or ""),
             expected_ctc=str(raw.get("expected_ctc") or ""),
             ctc_currency=str(raw.get("ctc_currency") or "INR"),
@@ -97,16 +119,49 @@ def is_sensitive_label(label: str) -> bool:
     return _SENSITIVE.search(label or "") is not None
 
 
-def answer_for_label(standing: StandingAnswers | None, label: str) -> str | None:
+def latest_role(profile: Profile | None) -> tuple[str, str]:
+    """Company and title of the current role, or the last one listed."""
+    if profile is None or not profile.experience:
+        return "", ""
+    current = [
+        role
+        for role in profile.experience
+        if (role.end or "").strip().casefold() in {"", "present", "current", "now"}
+    ]
+    role = current[-1] if current else profile.experience[-1]
+    return role.company, role.title
+
+
+def answer_for_label(
+    standing: StandingAnswers | None,
+    label: str,
+    profile: Profile | None = None,
+) -> str | None:
     """Return a saved answer for this field, or None when the person has not set one."""
-    if standing is None or not label:
+    if not label:
         return None
+    company, title = latest_role(profile)
+    if standing is not None:
+        company = standing.current_company.strip() or company
+        title = standing.current_title.strip() or title
+    if _COMPANY.search(label):
+        return _blank(company)
+    if _TITLE.search(label):
+        return _blank(title)
+    if standing is None:
+        return None
+    if _NAUKRI.search(label) and re.search(r"(?i)\b(url|link|profile)\b", label):
+        return _blank(standing.links.get("naukri"))
+    if _OTHER_URL.search(label):
+        return _blank(standing.links.get("other") or standing.links.get("portfolio") or standing.links.get("website"))
     if _LINKEDIN.search(label):
         return _blank(standing.links.get("linkedin"))
     if _GITHUB.search(label):
         return _blank(standing.links.get("github"))
     if _PORTFOLIO.search(label):
-        return _blank(standing.links.get("portfolio") or standing.links.get("website"))
+        return _blank(standing.links.get("portfolio") or standing.links.get("website") or standing.links.get("other"))
+    if _OFFICE.search(label):
+        return _yes_no(standing.work_from_office_ok)
     if _NOTICE.search(label):
         return _blank(standing.notice_period)
     if _YEARS.search(label):
@@ -151,12 +206,17 @@ def _relocate(standing: StandingAnswers, label: str) -> str | None:
         return None
     folded = label.casefold()
     for city, willing in standing.relocate.items():
+        if city.casefold() in {"yes", "y", "true"}:
+            continue
         if city.casefold() in folded:
             return "Yes" if willing else "No"
-    willing = [city for city, ok in standing.relocate.items() if ok]
-    if not willing:
-        return "No"
-    return "Yes, " + ", ".join(willing)
+    willing = [city for city, ok in standing.relocate.items() if ok and city.casefold() not in {"yes", "y", "true"}]
+    open_flag = any(ok and city.casefold() in {"yes", "y", "true"} for city, ok in standing.relocate.items())
+    if willing:
+        return "Yes, " + ", ".join(willing)
+    if open_flag:
+        return "Yes, open to relocation"
+    return "No"
 
 
 def _demographic(standing: StandingAnswers, label: str) -> str | None:

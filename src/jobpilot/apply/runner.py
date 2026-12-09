@@ -115,6 +115,8 @@ def execute_plan(
             filler.upload(item.selector, item.value)
         elif item.action == "select" and item.value:
             filler.select(item.selector, item.value)
+        elif item.action == "check" and item.selector:
+            filler.check(item.selector)
         elif item.action == "consent" and allowed:
             filler.check(item.selector)
 

@@ -329,6 +329,9 @@ def load_standing(store: Store, user_id: str, settings: WorkerSettings) -> Stand
         pronouns=str(row.get("pronouns") or ""),
         years_experience=str(row.get("years_experience") or ""),
         sensitive=sensitive,
+        current_company=str(row.get("current_company") or ""),
+        current_title=str(row.get("current_title") or ""),
+        work_from_office_ok=str(row.get("work_from_office_ok") or ""),
     )
 
 
