@@ -8,6 +8,7 @@ from jobpilot.config import Settings
 from jobpilot.db import Database
 from jobpilot.models import JobPosting, ScoreRecord
 from jobpilot.profile import Profile, profile_corpus
+from jobpilot.score.fit import experience_years, mild_senior
 from jobpilot.score.prefilter import PrefilterResult, prefilter
 from jobpilot.score.providers import LLMProvider, build_provider
 from jobpilot.textutil import excerpt, parse_json_object
@@ -115,6 +116,11 @@ def score_job(
         reasons = llm_reasons or reasons
         dealbreakers = llm_breaks or dealbreakers
         final = 0.0 if label == "reject" else llm_score / 100
+        # The model replaces the prefilter score. Keep the seniority penalty.
+        years = experience_years(profile)
+        if label != "reject" and mild_senior(job.title, years):
+            final *= 0.6
+            reasons.append(f"senior title down-weighted for about {years} years of experience")
     except Exception as exc:
         llm_error = f"{type(exc).__name__}: {exc}"
         reasons.append(f"LLM skipped: {llm_error}")

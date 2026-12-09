@@ -131,6 +131,10 @@ def test_dry_run_packet_is_private(conn, database_url: str, tmp_path: Path) -> N
     assert "4 hours" in application["resume_md"]
     assert application["validation_ok"] is True
     assert application["status"] == "prepared"
+    score_user(store, owner, settings, rescore=True)
+    kept = store.get_application(owner, application_id)
+    assert kept is not None
+    assert kept["status"] == "prepared"
 
     result = run_apply(store, owner, application_id, settings, mode="dry-run", html=html)
     conn.commit()

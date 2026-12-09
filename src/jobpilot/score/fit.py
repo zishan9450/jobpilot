@@ -26,9 +26,37 @@ _GENERIC = frozenset(
         "software",
     }
 )
-_SENIOR_TITLE = re.compile(
-    r"(?i)\b(staff|principal|distinguished|director|vice president|\bvp\b|head of|senior|\bsr\b)\b"
+# Hard filter under about four years. Sr, Senior, and SDE III are handled separately.
+_LEADERSHIP = re.compile(
+    r"(?i)\b(staff\+?|principal|distinguished|director|vice president|vp|head of|architect|lead)\b"
 )
+_MILD_SENIOR = re.compile(r"(?i)(\bsr\.?\b|\bsenior\b|\bsde\s*(?:iii|3)\b|\bswe\s*(?:iii|3)\b)")
+_MONTHS = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
 _BLOCKED_REGION = re.compile(
     r"(?i)\b(united states|u\.s\.a?\.?|usa|us|us only|united kingdom|uk|uk only|"
     r"europe|european|eu|eu only|canada|latam|emea|australia)\b"
@@ -40,45 +68,73 @@ _INDIA = re.compile(
 
 
 def experience_years(profile: Profile, *, today: date | None = None) -> float | None:
-    """Span from the earliest start date to the latest end (present = today)."""
+    """Years worked, from locked role dates. Month names such as ``Feb 2025`` count.
+
+    Overlapping roles are merged. When no role has a date, years since the
+    latest education end date are used instead.
+    """
     today = today or date.today()
-    starts: list[date] = []
-    ends: list[date] = []
+    intervals: list[tuple[date, date]] = []
     for role in profile.experience:
         start = _year_month(role.start)
         if start is None:
             continue
         end = _year_month(role.end) or today
-        starts.append(start)
-        ends.append(end if end >= start else start)
-    if not starts:
-        return None
-    return round((max(ends) - min(starts)).days / 365.25, 2)
+        if end < start:
+            end = start
+        intervals.append((start, end))
+    if not intervals:
+        graduations = [_year_month(item.end) for item in profile.education]
+        graduations = [item for item in graduations if item is not None and item <= today]
+        if not graduations:
+            return None
+        return round((today - max(graduations)).days / 365.25, 2)
+    intervals.sort()
+    merged: list[list[date]] = [[intervals[0][0], intervals[0][1]]]
+    for start, end in intervals[1:]:
+        if start > merged[-1][1]:
+            merged.append([start, end])
+        elif end > merged[-1][1]:
+            merged[-1][1] = end
+    days = sum((end - start).days for start, end in merged)
+    return round(days / 365.25, 2)
 
 
 def _year_month(value: str) -> date | None:
-    text = (value or "").strip().casefold()
-    if not text or text in {"present", "current", "now"}:
+    text = (value or "").strip().casefold().rstrip(".")
+    if not text or text in {"present", "current", "now", "ongoing"}:
         return None
-    match = re.match(r"(\d{4})(?:-(\d{1,2}))?", text)
-    if not match:
-        return None
-    month = int(match.group(2) or 1)
-    month = min(max(month, 1), 12)
-    return date(int(match.group(1)), month, 1)
+    named = re.match(r"([a-z]+)\.?\s+(\d{4})", text)
+    if named and named.group(1) in _MONTHS:
+        return date(int(named.group(2)), _MONTHS[named.group(1)], 1)
+    iso = re.match(r"(\d{4})(?:[-/.](\d{1,2}))?", text)
+    if iso:
+        month = int(iso.group(2) or 1)
+        month = min(max(month, 1), 12)
+        return date(int(iso.group(1)), month, 1)
+    swapped = re.match(r"(\d{1,2})[-/](\d{4})", text)
+    if swapped:
+        month = min(max(int(swapped.group(1)), 1), 12)
+        return date(int(swapped.group(2)), month, 1)
+    return None
 
 
 def too_senior(title: str, years: float | None) -> bool:
-    """Staff, principal, and senior titles are a poor fit for about a year of experience."""
+    """Staff, Principal, Director, Lead, Architect, and similar titles.
+
+    Filtered when locked experience is under about four years. Sr, Senior,
+    and SDE III are not filtered here.
+    """
     if years is None or years >= 4:
         return False
-    if not _SENIOR_TITLE.search(title or ""):
+    return _LEADERSHIP.search(title or "") is not None
+
+
+def mild_senior(title: str, years: float | None) -> bool:
+    """Sr, Senior, and SDE III are a softer penalty, not a rejection."""
+    if years is None or years >= 4 or too_senior(title, years):
         return False
-    if years < 3:
-        return True
-    # Three to four years can stretch to senior, not staff or principal.
-    leadership = r"(?i)\b(staff|principal|distinguished|director|vice president|\bvp\b|head of)\b"
-    return re.search(leadership, title) is not None
+    return _MILD_SENIOR.search(title or "") is not None
 
 
 def remote_region_blocked(location: str, preferred: tuple[str, ...]) -> bool:

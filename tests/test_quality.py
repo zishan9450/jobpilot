@@ -70,6 +70,52 @@ def test_unknown_salary_is_not_a_rejection() -> None:
     assert salary_below_floor("Build pipelines in Python.", 1_200_000, "INR") is None
 
 
+ELASTIC_DONATION = (
+    "vacation days each year</li>\n"
+    "<li>Increase your impact - We match up to $2000 (or local currency equivalent) "
+    "for financial donations and service</li>\n"
+    "<li>Up to 40 hours each year to use toward volunteer projects you love</li>"
+)
+RAMP_SPEND = (
+    "We automate how over $275B in annualized spend flows in and out of 85,000+ companies: "
+    "authorizing payments.\n"
+    "Workplace pension through Penfold, with salary sacrifice option."
+)
+
+
+def test_elastic_donation_match_is_not_a_salary() -> None:
+    assert salary_tops(ELASTIC_DONATION) == []
+    assert salary_below_floor(ELASTIC_DONATION, 1_200_000, "INR") is None
+    labelled = ELASTIC_DONATION + "\nCompensation range: $140,000 - $180,000 per year."
+    assert salary_tops(labelled)[0] == (180000, "USD")
+    assert salary_below_floor(labelled, 1_200_000, "INR") is None
+
+
+def test_ramp_spend_and_pension_are_not_a_salary() -> None:
+    assert salary_tops(RAMP_SPEND) == []
+    assert salary_below_floor(RAMP_SPEND, 1_200_000, "INR") is None
+
+
+def test_low_annual_amount_is_ignored_unless_monthly() -> None:
+    assert salary_tops("Salary: $8,000 per year.") == []
+    assert salary_below_floor("Salary: $8,000 per year.", 1_200_000, "INR") is None
+    monthly = salary_tops("Base salary ₹25,000 per month.")
+    assert monthly == [(300_000, "INR")]
+    assert salary_below_floor("Base salary ₹25,000 per month.", 1_200_000, "INR") is not None
+
+
+def test_structured_salary_range_beats_a_donation_line() -> None:
+    raw = {
+        "salaryRange": {
+            "min": 140000,
+            "max": 180000,
+            "currency": "USD",
+            "interval": "per-year-salary",
+        }
+    }
+    assert salary_below_floor(ELASTIC_DONATION, 1_200_000, "INR", raw=raw) is None
+
+
 def test_remote_us_is_blocked_and_remote_india_is_not() -> None:
     profile = _profile()
     blocked = prefilter(profile, _job("Data Engineer", "Remote - United States", "Python."), threshold=0.18)
@@ -84,9 +130,27 @@ def test_remote_us_is_blocked_and_remote_india_is_not() -> None:
     assert unknown.label != "filtered"
 
 
-def test_one_year_filters_staff_and_senior() -> None:
-    profile = _profile()
-    profile = profile_from_mapping(
+def _month_name(year: int, month: int) -> str:
+    names = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    return f"{names[month - 1]} {year}"
+
+
+def _shift_month(year: int, month: int, back: int) -> tuple[int, int]:
+    month -= back
+    while month <= 0:
+        month += 12
+        year -= 1
+    return year, month
+
+
+def _grad_profile():
+    """About a year of experience, with the month-name dates a resume lock stores."""
+    from datetime import date
+
+    today = date.today()
+    start_y, start_m = _shift_month(today.year, today.month, 14)
+    mid_y, mid_m = _shift_month(today.year, today.month, 10)
+    return profile_from_mapping(
         {
             "person": {"name": "Avery Shah", "email": "avery.shah@example.com", "location": "Pune"},
             "skills": ["Python", "SQL"],
@@ -94,7 +158,91 @@ def test_one_year_filters_staff_and_senior() -> None:
                 {
                     "company": "Northwind Analytics",
                     "title": "Data Engineer",
-                    "start": "2025-11",
+                    "start": _month_name(start_y, start_m),
+                    "end": _month_name(mid_y, mid_m),
+                    "bullets": [{"text": "Built a warehouse."}],
+                },
+                {
+                    "company": "Contoso",
+                    "title": "Software Engineer",
+                    "start": _month_name(mid_y, mid_m),
+                    "end": "Present",
+                    "bullets": [{"text": "Shipped pipelines."}],
+                },
+            ],
+            "education": [{"school": "Example University", "degree": "B.Tech", "end": str(mid_y)}],
+            "preferences": {
+                "target_titles": ["Data Engineer"],
+                "locations": ["Pune"],
+                "remote": "any",
+                "salary_floor": 1_200_000,
+                "salary_currency": "INR",
+            },
+        }
+    )
+
+
+def test_month_name_dates_are_about_one_year() -> None:
+    from datetime import date
+
+    from jobpilot.score.fit import experience_years
+
+    profile = profile_from_mapping(
+        {
+            "person": {"name": "Avery Shah", "email": "avery.shah@example.com"},
+            "experience": [
+                {
+                    "company": "Northwind",
+                    "title": "Data Engineer",
+                    "start": "Feb 2025",
+                    "end": "Nov 2025",
+                    "bullets": [],
+                },
+                {
+                    "company": "Contoso",
+                    "title": "Software Engineer",
+                    "start": "Nov 2025",
+                    "end": "Present",
+                    "bullets": [],
+                },
+            ],
+        }
+    )
+    years = experience_years(profile, today=date(2026, 12, 9))
+    assert years is not None
+    assert 1.5 < years < 2.0
+
+
+def test_one_year_filters_leadership_and_downweights_senior() -> None:
+    profile = _grad_profile()
+    for title in (
+        "Staff SWE, Data Platform",
+        "Staff+ Software Engineer, Data Infrastructure",
+        "Principal Data Scientist",
+        "Director of Data Engineering",
+        "Lead Data Engineer",
+        "Data Architect",
+    ):
+        result = prefilter(profile, _job(title, "Pune", "Python and SQL pipelines."), threshold=0.18)
+        assert any("too senior" in item for item in result.dealbreakers), title
+    senior = prefilter(profile, _job("Senior Data Engineer", "Pune", "Python and SQL pipelines."), threshold=0.18)
+    shortened = prefilter(profile, _job("Sr Data Engineer", "Pune", "Python and SQL pipelines."), threshold=0.18)
+    third = prefilter(profile, _job("SDE III, Data Engineering", "Pune", "Python and SQL pipelines."), threshold=0.18)
+    plain = prefilter(profile, _job("Data Engineer", "Pune", "Python and SQL pipelines."), threshold=0.18)
+    for result in (senior, shortened, third):
+        assert result.dealbreakers == []
+        assert result.label != "reject"
+        assert result.score < plain.score
+        assert any("down-weighted" in item for item in result.reasons)
+    seasoned = profile_from_mapping(
+        {
+            "person": {"name": "Avery Shah", "email": "avery.shah@example.com", "location": "Pune"},
+            "skills": ["Python", "SQL"],
+            "experience": [
+                {
+                    "company": "Northwind Analytics",
+                    "title": "Data Engineer",
+                    "start": "2016-01",
                     "end": "present",
                     "bullets": [{"text": "Built a warehouse."}],
                 }
@@ -102,8 +250,8 @@ def test_one_year_filters_staff_and_senior() -> None:
             "preferences": {"target_titles": ["Data Engineer"], "locations": ["Pune"], "remote": "any"},
         }
     )
-    staff = prefilter(profile, _job("Staff Data Engineer", "Pune", "Python."), threshold=0.18)
-    assert any("too senior" in item for item in staff.dealbreakers)
+    staff = prefilter(seasoned, _job("Staff Data Engineer", "Pune", "Python and SQL pipelines."), threshold=0.18)
+    assert not any("too senior" in item for item in staff.dealbreakers)
 
 
 def test_title_gate_keeps_data_platform_and_drops_support() -> None:

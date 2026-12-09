@@ -2,11 +2,15 @@
 
 Rates are units of each currency per 1 USD. They are coarse and only used to
 compare a posted range with a user's floor. They are not a payroll conversion.
+Amounts count only when they come from a structured compensation field or a
+clearly labelled pay range. Donation matches and other benefit figures do not.
 """
 
 from __future__ import annotations
 
+import html
 import re
+from typing import Any
 
 # Units of currency per 1 USD.
 PER_USD: dict[str, float] = {
@@ -20,19 +24,35 @@ PER_USD: dict[str, float] = {
     "AED": 3.67,
 }
 
-_CONTEXT = re.compile(r"(?i)\b(salary|compensation|ctc|pay|package|lpa|stipend)\b")
+# A pay label has to sit in the same sentence as the amount. "each year" in a
+# benefits list is not one of these.
+_PAY_LABEL = re.compile(
+    r"(?i)\b("
+    r"base(?:\s+(?:salary|pay|compensation))?|"
+    r"salary(?!\s+sacrifice)|compensation|\bctc\b|lpa|"
+    r"per\s+annum|per\s+year|annually|a\s+year|p\.a\.|"
+    r"per\s+month|monthly|a\s+month|"
+    r"per\s+hour|hourly|an\s+hour"
+    r")\b"
+)
+_MONTHLY = re.compile(r"(?i)\b(per\s+month|monthly|a\s+month|p\.m\.)\b")
+_HOURLY = re.compile(r"(?i)\b(per\s+hour|hourly|an\s+hour|/hour)\b")
+_BENEFIT = re.compile(
+    r"(?i)(donation|volunteer|401\s*\(?k\)?|pension|salary sacrifice|wellness|"
+    r"learning budget|reimburs|match up to|snack|gym membership)"
+)
 _OFFER = re.compile(
     r"(?ix)"
     r"(?P<cur1>₹|rs\.?|inr|usd|us\$|\$|eur|€|gbp|£|cad|sgd|aed|aud)?"
     r"\s*"
     r"(?P<a>\d{1,3}(?:(?:,\d{2,3})+|\d*)(?:\.\d+)?)"
-    r"\s*(?P<u1>k|lpa|lakhs?|crores?|cr)?"
+    r"(?:\s*(?P<u1>k|m|mn|million|b|bn|billion|lpa|lakhs?|crores?|cr)\b)?"
     r"(?:"
     r"\s*(?:-|–|to)\s*"
     r"(?P<cur2>₹|rs\.?|inr|usd|us\$|\$|eur|€|gbp|£|cad|sgd|aed|aud)?"
     r"\s*"
     r"(?P<b>\d{1,3}(?:(?:,\d{2,3})+|\d*)(?:\.\d+)?)"
-    r"\s*(?P<u2>k|lpa|lakhs?|crores?|cr)?"
+    r"(?:\s*(?P<u2>k|m|mn|million|b|bn|billion|lpa|lakhs?|crores?|cr)\b)?"
     r")?"
 )
 
@@ -76,6 +96,10 @@ def _scale(number: float, unit: str | None) -> float:
     folded = unit.casefold()
     if folded == "k":
         return number * 1000
+    if folded in {"m", "mn", "million"}:
+        return number * 1_000_000
+    if folded in {"b", "bn", "billion"}:
+        return number * 1_000_000_000
     if folded in {"lpa", "lakh", "lakhs"}:
         return number * 100_000
     if folded in {"cr", "crore", "crores"}:
@@ -87,55 +111,145 @@ def _number(raw: str) -> float:
     return float(raw.replace(",", ""))
 
 
-def salary_tops(text: str) -> list[tuple[float, str]]:
-    """Top of each labeled salary range, as (yearly amount, currency).
+def _plain(text: str) -> str:
+    cleaned = re.sub(r"(?i)<\s*br\s*/?>", "\n", text or "")
+    cleaned = re.sub(r"(?i)</\s*(p|li|div|h[1-6]|tr|ul|ol)\s*>", "\n", cleaned)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    return html.unescape(cleaned)
 
-    A mention without a recognizable currency is skipped.
+
+def _sentences(text: str) -> list[str]:
+    parts = re.split(r"[\n;]+|(?<=[.!?])\s+", _plain(text))
+    return [re.sub(r"\s+", " ", part).strip() for part in parts if part.strip()]
+
+
+def _annualize(amount: float, sentence: str) -> float:
+    if _MONTHLY.search(sentence):
+        return amount * 12
+    if _HOURLY.search(sentence):
+        return amount * 40 * 52
+    return amount
+
+
+def _plausible(amount: float, currency: str) -> bool:
+    """Drop benefit-sized annual figures. Monthly amounts are converted first."""
+    if currency == "INR":
+        return amount >= 150_000
+    usd = to_currency(amount, currency, "USD")
+    return usd is not None and usd >= 10_000
+
+
+def _offer_top(match: re.Match[str], sentence: str) -> tuple[float, str] | None:
+    if not match.group("cur1") and not match.group("cur2") and not match.group("u1") and not match.group("u2"):
+        return None
+    window_start = max(0, match.start() - 48)
+    window = sentence[window_start : match.end() + 48]
+    if _BENEFIT.search(window):
+        return None
+    raw_a = match.group("a")
+    if not raw_a or raw_a in {".", ""}:
+        return None
+    try:
+        amount_a = _number(raw_a)
+    except ValueError:
+        return None
+    if amount_a <= 0:
+        return None
+    unit_a = match.group("u1")
+    unit_b = match.group("u2")
+    currency = _currency(match.group("cur1") or match.group("cur2"), unit_a or unit_b)
+    if currency is None:
+        return None
+    shared_unit = unit_a or unit_b
+    top = _scale(amount_a, shared_unit if unit_a is None else unit_a)
+    if match.group("b"):
+        try:
+            amount_b = _number(match.group("b"))
+        except ValueError:
+            amount_b = 0
+        if amount_b > 0:
+            top = max(top, _scale(amount_b, unit_b or shared_unit))
+    top = _annualize(top, sentence)
+    if not _plausible(top, currency):
+        return None
+    return top, currency
+
+
+def salary_tops(text: str) -> list[tuple[float, str]]:
+    """Top of each labelled pay range, as (yearly amount, currency).
+
+    A dollar amount with no pay label, including a donation match, is skipped.
+    So is an annual figure under about $10k or ₹1.5L, unless it was monthly.
     """
     found: list[tuple[float, str]] = []
-    for match in _OFFER.finditer(text):
-        window = text[max(0, match.start() - 48) : match.end() + 24]
-        if not _CONTEXT.search(window) and not match.group("cur1") and not match.group("u1"):
+    for sentence in _sentences(text):
+        if not _PAY_LABEL.search(sentence):
             continue
-        raw_a = match.group("a")
-        if not raw_a or raw_a in {".", ""}:
-            continue
-        try:
-            amount_a = _number(raw_a)
-        except ValueError:
-            continue
-        if amount_a <= 0:
-            continue
-        unit_a = match.group("u1")
-        currency = _currency(match.group("cur1") or match.group("cur2"), unit_a or match.group("u2"))
-        if currency is None:
-            continue
-        top = _scale(amount_a, unit_a)
-        if match.group("b"):
-            try:
-                amount_b = _number(match.group("b"))
-            except ValueError:
-                amount_b = 0
-            if amount_b > 0:
-                top = max(top, _scale(amount_b, match.group("u2") or unit_a))
-        # A bare 80 next to "salary" with no unit is not a yearly amount.
-        if top < 1000 and not unit_a:
-            continue
-        found.append((top, currency))
+        for match in _OFFER.finditer(sentence):
+            parsed = _offer_top(match, sentence)
+            if parsed is not None:
+                found.append(parsed)
     return found
 
 
-def salary_below_floor(text: str, floor: int | None, currency: str | None) -> str | None:
+def structured_salary_tops(raw: dict[str, Any] | None) -> list[tuple[float, str]]:
+    """Pay ranges published as fields, not as prose in the posting."""
+    if not isinstance(raw, dict):
+        return []
+    found: list[tuple[float, str]] = []
+    range_value = raw.get("salaryRange") or raw.get("salary_range")
+    if isinstance(range_value, dict):
+        currency = str(range_value.get("currency") or "").upper()
+        interval = str(range_value.get("interval") or "")
+        numbers = [
+            float(range_value[key])
+            for key in ("max", "min")
+            if isinstance(range_value.get(key), (int, float)) and float(range_value[key]) > 0
+        ]
+        if numbers and currency in PER_USD:
+            top = max(numbers)
+            if "month" in interval:
+                top *= 12
+            elif "hour" in interval:
+                top *= 40 * 52
+            if _plausible(top, currency):
+                found.append((top, currency))
+    metadata = raw.get("metadata")
+    if isinstance(metadata, list):
+        for item in metadata:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            value = item.get("value")
+            if isinstance(value, str) and _PAY_LABEL.search(name):
+                found.extend(salary_tops(f"{name}: {value}"))
+    compensation = raw.get("compensation")
+    if isinstance(compensation, dict):
+        summary = compensation.get("scrapeableCompensationSalarySummary") or compensation.get(
+            "compensationTierSummary"
+        )
+        if isinstance(summary, str):
+            found.extend(salary_tops(f"compensation {summary}"))
+    return found
+
+
+def salary_below_floor(
+    text: str,
+    floor: int | None,
+    currency: str | None,
+    raw: dict[str, Any] | None = None,
+) -> str | None:
     """Return a reason when every known posted top is below the floor.
 
-    Missing salary or an unrecognized currency does not reject the job.
+    Missing salary, a benefit amount, or an unrecognized currency does not
+    reject the job. A structured range wins over prose when one is present.
     """
     if floor is None or floor <= 0:
         return None
     target = (currency or "USD").upper()
     if target not in PER_USD:
         return None
-    tops = salary_tops(text)
+    tops = structured_salary_tops(raw) or salary_tops(text)
     if not tops:
         return None
     converted = [to_currency(amount, src, target) for amount, src in tops]

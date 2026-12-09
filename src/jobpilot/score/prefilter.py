@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 from jobpilot.models import JobPosting
 from jobpilot.profile import Profile
-from jobpilot.score.fit import experience_years, remote_region_blocked, title_fits, too_senior
+from jobpilot.score.fit import experience_years, mild_senior, remote_region_blocked, title_fits, too_senior
 from jobpilot.score.money import salary_below_floor
 from jobpilot.score.places import job_is_remote, location_hits
 from jobpilot.textutil import phrase_hit, tokens
@@ -135,6 +135,7 @@ def prefilter(profile: Profile, job: JobPosting, *, threshold: float) -> Prefilt
         blob,
         profile.preferences.salary_floor,
         profile.preferences.salary_currency,
+        raw=job.raw if isinstance(job.raw, dict) else None,
     )
     if salary_reason:
         dealbreakers.append(salary_reason)
@@ -190,6 +191,9 @@ def prefilter(profile: Profile, job: JobPosting, *, threshold: float) -> Prefilt
         score *= 0.85
         reasons.append("on-site wording, remote preferred")
 
+    if not dealbreakers and mild_senior(job.title, years):
+        score *= 0.6
+        reasons.append(f"senior title down-weighted for about {years} years of experience")
     score = max(0.0, min(1.0, score))
     if dealbreakers:
         reasons.append("dealbreaker: " + "; ".join(dealbreakers))

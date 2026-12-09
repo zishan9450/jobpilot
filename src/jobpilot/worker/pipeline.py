@@ -743,6 +743,7 @@ def refresh_user(
     rescore: bool = False,
 ) -> dict[str, int]:
     scored = score_user(store, user_id, settings, rescore=rescore)
+    # New matches only. Applications already prepared stay where they are.
     prepared = prepare_top(store, user_id, settings)
     return {"scored": int(scored.get("scored", 0)), "prepared": prepared}
 
