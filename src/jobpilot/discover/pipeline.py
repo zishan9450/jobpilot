@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from jobpilot.config import Settings
 from jobpilot.db import Database
@@ -41,18 +43,24 @@ class DiscoverStats:
         return sum(1 for item in self.sources if item.error is None)
 
 
-def _prefer(postings: list[JobPosting], limit: int, profile: Profile | None) -> list[JobPosting]:
+def _prefer(
+    postings: list[JobPosting],
+    limit: int,
+    profile: Profile | None,
+    rank: Any | None = None,
+) -> list[JobPosting]:
     """Keep the closest roles when a source returns more than the caller asked to store."""
     if limit <= 0 or len(postings) <= limit:
         return postings
-    if profile is None:
-        return postings[:limit]
-    ranked = sorted(
-        postings,
-        key=lambda job: prefilter(profile, job, threshold=0).score,
-        reverse=True,
-    )
-    return ranked[:limit]
+    if profile is not None:
+        return sorted(
+            postings,
+            key=lambda job: prefilter(profile, job, threshold=0).score,
+            reverse=True,
+        )[:limit]
+    if rank is not None:
+        return sorted(postings, key=rank, reverse=True)[:limit]
+    return postings[:limit]
 
 
 def _store(db: Database, postings: list[JobPosting], limit: int) -> tuple[int, int, int, int]:
@@ -69,6 +77,19 @@ def _store(db: Database, postings: list[JobPosting], limit: int) -> tuple[int, i
     return len(considered), inserted, updated, duplicates
 
 
+def catalog_rank(job: JobPosting) -> float:
+    """Prefer India and data/AI titles when a shared crawl has to drop rows."""
+    text = f"{job.title}\n{job.location}".casefold()
+    score = 0.0
+    places = ("india", "bengaluru", "bangalore", "pune", "hyderabad", "mumbai", "delhi", "gurugram", "remote")
+    roles = ("data", "analytics", "machine learning", " ml", "ai ", "engineer")
+    if any(token in text for token in places):
+        score += 2
+    if any(token in text for token in roles):
+        score += 2
+    return score
+
+
 def discover(
     settings: Settings,
     db: Database,
@@ -76,6 +97,7 @@ def discover(
     limit: int = 0,
     client: HttpClient | None = None,
     profile: Profile | None = None,
+    rank: Callable[[JobPosting], float] | None = None,
 ) -> DiscoverStats:
     own_client = client is None
     http = client or HttpxClient(settings.user_agent)
@@ -95,7 +117,7 @@ def discover(
                     postings = parse_ashby(payload, company)
                 else:
                     raise ValueError(f"unknown ats {company.ats}")
-                chosen = _prefer(postings, limit, profile)
+                chosen = _prefer(postings, limit, profile, rank)
                 result.fetched, result.inserted, result.updated, result.duplicates = _store(db, chosen, 0)
             except Exception as exc:  # one board should not sink the run
                 result.error = f"{type(exc).__name__}: {exc}"
@@ -114,7 +136,7 @@ def discover(
                     postings = parse_json_feed(http.get_json(feed.url), feed)
                 else:
                     raise ValueError(f"unknown feed type {feed.kind}")
-                chosen = _prefer(postings, limit, profile)
+                chosen = _prefer(postings, limit, profile, rank)
                 result.fetched, result.inserted, result.updated, result.duplicates = _store(db, chosen, 0)
             except Exception as exc:
                 result.error = f"{type(exc).__name__}: {exc}"

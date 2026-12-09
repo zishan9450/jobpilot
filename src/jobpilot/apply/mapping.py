@@ -184,7 +184,7 @@ def _profile_key(label: str) -> str | None:
     folded = label.casefold()
     best: tuple[int, str] | None = None
     for phrase, key in _SYNONYMS:
-        if phrase in folded and (best is None or len(phrase) > best[0]):
+        if re.search(rf"\b{re.escape(phrase)}\b", folded) and (best is None or len(phrase) > best[0]):
             best = (len(phrase), key)
     return None if best is None else best[1]
 

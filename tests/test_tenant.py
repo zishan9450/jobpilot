@@ -136,5 +136,6 @@ def test_product_status_maps_walls_to_needs_you() -> None:
     assert product_status("needs_human") == "needs_you"
     assert product_status("needs_answers") == "needs_you"
     assert product_status("manual") == "manual"
-    assert product_status("dry_run") == "approved"
+    assert product_status("dry_run") == "prepared"
+    assert product_status("dry_run", current="approved") == "approved"
     assert product_status("submitted") == "submitted"

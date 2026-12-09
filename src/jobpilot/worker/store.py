@@ -19,7 +19,9 @@ EMBED_DIMS = 256
 
 
 def connect(database_url: str) -> psycopg.Connection:
-    return psycopg.connect(database_url, row_factory=dict_row)
+    # Autocommit so a queue item does not hold one transaction open across HTTP calls.
+    # clock_timestamp() is statement time, so timings stay honest across HTTP calls.
+    return psycopg.connect(database_url, row_factory=dict_row, autocommit=True)
 
 
 def vector_literal(values: list[float]) -> str:
@@ -52,7 +54,7 @@ class Store:
               url, description, department, posted_at, content_hash, raw, embedding, discovered_at
             ) values (
               %s, %s, %s, %s, %s, %s, %s, %s,
-              %s, %s, %s, %s, %s, %s, %s::vector, now()
+              %s, %s, %s, %s, %s, %s, %s::vector, clock_timestamp()
             )
             on conflict (id) do update set
               title = excluded.title,
@@ -87,11 +89,16 @@ class Store:
         return "updated" if existing else "inserted"
 
     def list_sources(self) -> list[dict[str, Any]]:
-        return list(
-            self.conn.execute(
+        try:
+            rows = self.conn.execute(
+                "select name, kind, board, url, enabled, options from job_sources where enabled order by name"
+            ).fetchall()
+        except psycopg.errors.UndefinedColumn:
+            rows = self.conn.execute(
                 "select name, kind, board, url, enabled from job_sources where enabled order by name"
             ).fetchall()
-        )
+            return [{**row, "options": {}} for row in rows]
+        return list(rows)
 
     def load_profile(self, user_id: str) -> Profile | None:
         row = self.conn.execute(
@@ -163,7 +170,14 @@ class Store:
             (vector_literal(values), user_id),
         )
 
-    def shortlist_jobs(self, user_id: str, embedding: list[float], limit: int) -> list[JobPosting]:
+    def shortlist_jobs(
+        self,
+        user_id: str,
+        embedding: list[float],
+        limit: int,
+        *,
+        rescore: bool = False,
+    ) -> list[JobPosting]:
         rows = self.conn.execute(
             """
             with shortlist as (
@@ -179,17 +193,40 @@ class Store:
                 order by discovered_at desc
                 limit %s
               )
+              union
+              (
+                select job_id as id from user_job_matches
+                where user_id = %s and %s
+              )
             )
             select jobs.* from jobs
             join shortlist on shortlist.id = jobs.id
-            where not exists (
+            where %s or not exists (
               select 1 from user_job_matches m
               where m.user_id = %s and m.job_id = jobs.id
             )
             """,
-            (vector_literal(embedding), limit, limit, user_id),
+            (vector_literal(embedding), limit, limit, user_id, rescore, rescore, user_id),
         ).fetchall()
         return [_job(row) for row in rows]
+
+    def preferences_newer_than_scores(self, user_id: str) -> bool:
+        row = self.conn.execute(
+            """
+            select
+              (select max(updated_at) from preferences where user_id = %s) as prefs_at,
+              (select max(updated_at) from profile_facts where user_id = %s and locked) as facts_at,
+              (select max(scored_at) from user_job_matches where user_id = %s) as scored_at
+            """,
+            (user_id, user_id, user_id),
+        ).fetchone()
+        if row is None or row["scored_at"] is None:
+            return False
+        latest = row["scored_at"]
+        return bool(
+            (row["prefs_at"] is not None and row["prefs_at"] > latest)
+            or (row["facts_at"] is not None and row["facts_at"] > latest)
+        )
 
     def upsert_match(self, user_id: str, record: Any) -> None:
         self.conn.execute(
@@ -198,7 +235,7 @@ class Store:
               user_id, job_id, prefilter_score, embedding_score, llm_score, final_score,
               label, reasons, dealbreakers, matched_skills, model, llm_error, status, scored_at
             ) values (
-              %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'matched', now()
+              %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'matched', clock_timestamp()
             )
             on conflict (user_id, job_id) do update set
               prefilter_score = excluded.prefilter_score,
@@ -211,7 +248,7 @@ class Store:
               matched_skills = excluded.matched_skills,
               model = excluded.model,
               llm_error = excluded.llm_error,
-              scored_at = now()
+              scored_at = clock_timestamp()
             where user_job_matches.status <> 'dismissed'
             """,
             (
@@ -378,7 +415,7 @@ class Store:
               notes = %s,
               review = %s,
               apply_result = %s,
-              submitted_at = case when %s then now() else submitted_at end
+              submitted_at = case when %s then clock_timestamp() else submitted_at end
             where user_id = %s and id = %s
             """,
             (status, ats, notes, Json(review), Json(result), submitted, user_id, application_id),
@@ -479,7 +516,7 @@ class Store:
             on conflict (user_id) do update set
               openai_key_ciphertext = excluded.openai_key_ciphertext,
               key_hint = excluded.key_hint,
-              updated_at = now()
+              updated_at = clock_timestamp()
             """,
             (user_id, ciphertext, key_hint),
         )
@@ -498,7 +535,7 @@ class Store:
         self.conn.execute(
             """
             insert into notifications (user_id, kind, payload, channel, sent_at)
-            values (%s, %s, %s, %s, case when %s = 'email' then now() else null end)
+            values (%s, %s, %s, %s, case when %s = 'email' then clock_timestamp() else null end)
             """,
             (user_id, kind, Json(payload), channel, channel),
         )
@@ -517,7 +554,7 @@ class Store:
               and kind = 'apply'
               and payload->>'mode' = 'submit'
               and status <> 'failed'
-              and created_at >= date_trunc('day', now() at time zone 'utc')
+              and created_at >= date_trunc('day', clock_timestamp() at time zone 'utc')
             """,
             (user_id,),
         ).fetchone()
@@ -543,10 +580,10 @@ class Store:
         self.conn.execute(
             """
             update work_queue
-            set status = 'queued', locked_at = null, updated_at = now(),
-                run_after = now() + interval '30 seconds'
+            set status = 'queued', locked_at = null, updated_at = clock_timestamp(),
+                run_after = clock_timestamp() + interval '30 seconds'
             where status = 'running'
-              and locked_at < now() - interval '15 minutes'
+              and locked_at < clock_timestamp() - interval '15 minutes'
               and attempts < max_attempts
             """
         )
@@ -554,13 +591,13 @@ class Store:
             """
             update work_queue set
               status = 'running',
-              locked_at = now(),
+              locked_at = clock_timestamp(),
               locked_by = %s,
               attempts = attempts + 1,
-              updated_at = now()
+              updated_at = clock_timestamp()
             where id = (
               select id from work_queue
-              where status = 'queued' and run_after <= now()
+              where status = 'queued' and run_after <= clock_timestamp()
               order by created_at
               for update skip locked
               limit 1
@@ -575,7 +612,7 @@ class Store:
         self.conn.execute(
             """
             update work_queue
-            set status = 'done', last_error = null, updated_at = now()
+            set status = 'done', last_error = null, updated_at = clock_timestamp()
             where id = %s
             """,
             (job_id,),
@@ -586,7 +623,7 @@ class Store:
             self.conn.execute(
                 """
                 update work_queue
-                set status = 'failed', last_error = %s, updated_at = now()
+                set status = 'failed', last_error = %s, updated_at = clock_timestamp()
                 where id = %s
                 """,
                 (message[:500], job_id),
@@ -597,7 +634,7 @@ class Store:
             """
             update work_queue
             set status = 'queued', last_error = %s, locked_at = null,
-                run_after = now() + make_interval(secs => %s), updated_at = now()
+                run_after = clock_timestamp() + make_interval(secs => %s), updated_at = clock_timestamp()
             where id = %s
             """,
             (message[:500], delay, job_id),
@@ -606,8 +643,8 @@ class Store:
     def mark_schedule(self, name: str) -> None:
         self.conn.execute(
             """
-            insert into scheduler_state (name, ran_at) values (%s, now())
-            on conflict (name) do update set ran_at = now()
+            insert into scheduler_state (name, ran_at) values (%s, clock_timestamp())
+            on conflict (name) do update set ran_at = clock_timestamp()
             """,
             (name,),
         )

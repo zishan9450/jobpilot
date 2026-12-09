@@ -161,7 +161,11 @@ Health check path: `/health`.
 
 One instance is enough to start. Add replicas when the queue depth stays high; claiming is safe across processes.
 
-Playwright is not in the default image. Dry-run and the "needs you" handoff work without it. For live submit, use an image that installs `.[apply]` and `playwright install --with-deps chromium`, and keep `JOBPILOT_ALLOW_LIVE_SUBMIT` off until you have watched a dry-run you trust.
+The worker image installs Playwright and Chromium so a dry run can read Greenhouse, Lever, and Ashby forms. Give the service at least 2 GB of RAM. `JOBPILOT_ALLOW_LIVE_SUBMIT` defaults to off: a dry run records fields and stops before submit.
+
+### After the pipeline-quality migration
+
+Apply `supabase/migrations/20251209120000_sources_currency_repair.sql` (or `supabase db push`). It adds India and data/AI boards, turns a salary floor of 500,000+ that was stored as USD into INR, and moves dry-run applications that were marked approved back to prepared. Then click **Rescore** on the dashboard. Do not set `JOBPILOT_ALLOW_LIVE_SUBMIT` on Railway.
 
 ### 4. Email
 
@@ -170,7 +174,7 @@ Create a Resend API key and a verified domain. Set `RESEND_API_KEY` and `RESEND_
 ### 5. After deploy
 
 - Run a refresh for your own user from the dashboard and confirm matches appear.
-- Open a prepared application and approve the dry-run before enabling auto-apply.
+- Open a prepared application and run the dry run. Approving is a separate button. A dry run does not submit.
 - Confirm a second account cannot see the first account's rows (the RLS suite is the automated check; a second browser profile is the manual one).
 
 ## Operations

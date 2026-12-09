@@ -40,7 +40,7 @@ def dispatch(store: Store, settings: WorkerSettings, row: dict) -> None:
     if user_id is None:
         raise RuntimeError(f"{kind} requires a user")
     if kind == "refresh":
-        refresh_user(store, user_id, settings)
+        refresh_user(store, user_id, settings, rescore=bool(payload.get("rescore")))
         return
     if kind == "extract_resume":
         resume_id = str(payload.get("resume_id") or "")

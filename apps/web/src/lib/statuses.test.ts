@@ -9,8 +9,9 @@ describe("approval gates", () => {
     expect(canApprove({ status: "approved", validation_ok: true })).toBe(false);
   });
 
-  it("allows live submit only for supported ATSs", () => {
+  it("allows live submit only after approval on a supported ATS", () => {
     expect(canSubmit({ status: "approved", validation_ok: true, ats: "greenhouse" })).toBe(true);
+    expect(canSubmit({ status: "prepared", validation_ok: true, ats: "greenhouse" })).toBe(false);
     expect(canSubmit({ status: "approved", validation_ok: true, ats: "workday" })).toBe(false);
     expect(canSubmit({ status: "rejected", validation_ok: true, ats: "lever" })).toBe(false);
   });
@@ -34,6 +35,7 @@ describe("forms", () => {
 
   it("accepts a short preference list and splits comma text", () => {
     expect(splitList(" Data Engineer, , Bengaluru ")).toEqual(["Data Engineer", "Bengaluru"]);
+    expect(splitList("Stripe (Connect, Checkout), Pune")).toEqual(["Stripe (Connect, Checkout)", "Pune"]);
     const parsed = preferencesSchema.safeParse({
       titles: ["Data Engineer"],
       remote: "any",

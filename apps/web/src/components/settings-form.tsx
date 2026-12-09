@@ -5,7 +5,9 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { enqueueWork } from "@/lib/enqueue";
 import { createClient } from "@/lib/supabase/client";
+import { minuteKey } from "@/lib/utils";
 import { openAiKeySchema, preferencesSchema, splitList } from "@/lib/validation";
 
 export function SettingsForm({
@@ -20,6 +22,8 @@ export function SettingsForm({
     locations: string[];
     remote: "remote" | "hybrid" | "onsite" | "any";
     salary_floor: number | null;
+    salary_currency: string;
+    seniority: string[];
     dealbreakers: string[];
     exclude_companies: string[];
     daily_application_cap: number;
@@ -31,6 +35,9 @@ export function SettingsForm({
 }) {
   const router = useRouter();
   const [cap, setCap] = useState(preferences.daily_application_cap);
+  const [salary, setSalary] = useState(preferences.salary_floor?.toString() ?? "");
+  const [currency, setCurrency] = useState(preferences.salary_currency || "INR");
+  const [internships, setInternships] = useState(preferences.seniority.some((item) => item.toLowerCase().includes("intern")));
   const [autoApply, setAutoApply] = useState(preferences.auto_apply);
   const [notify, setNotify] = useState(notifyEmail);
   const [titles, setTitles] = useState(preferences.titles.join(", "));
@@ -46,7 +53,9 @@ export function SettingsForm({
       titles: splitList(titles),
       locations: preferences.locations,
       remote: preferences.remote,
-      salary_floor: preferences.salary_floor,
+      salary_floor: salary.trim() ? Number(salary) : null,
+      salary_currency: currency,
+      seniority: internships ? ["intern"] : preferences.seniority.filter((item) => !item.toLowerCase().includes("intern")),
       dealbreakers: preferences.dealbreakers,
       exclude_companies: preferences.exclude_companies,
       daily_application_cap: cap,
@@ -66,12 +75,21 @@ export function SettingsForm({
         titles: parsed.data.titles,
         daily_application_cap: parsed.data.daily_application_cap,
         auto_apply: parsed.data.auto_apply,
+        salary_floor: parsed.data.salary_floor,
+        salary_currency: parsed.data.salary_currency,
+        seniority: parsed.data.seniority,
       })
       .eq("user_id", userId);
     const profile = await supabase.from("profiles").update({ notify_email: notify }).eq("user_id", userId);
     if (prefs.error || profile.error) setError(prefs.error?.message ?? profile.error?.message ?? "Save failed");
     else {
-      setMessage("Saved.");
+      try {
+        await enqueueWork("refresh", { rescore: true }, minuteKey("rescore", userId));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Saved, but rescore was not queued");
+        return;
+      }
+      setMessage("Saved. Jobs will be rescored.");
       router.refresh();
     }
   }
@@ -126,11 +144,35 @@ export function SettingsForm({
         <h2 className="font-serif text-2xl">Applying</h2>
         <Label>Titles</Label>
         <Input value={titles} onChange={(event) => setTitles(event.target.value)} />
+        <div className="grid gap-3 sm:grid-cols-[8rem_1fr]">
+          <div>
+            <Label>Currency</Label>
+            <select
+              className="mt-1 h-10 w-full rounded-md border border-input bg-card px-3 text-sm"
+              value={currency}
+              onChange={(event) => setCurrency(event.target.value)}
+            >
+              {["INR", "USD", "EUR", "GBP", "SGD", "AED"].map((code) => (
+                <option key={code} value={code}>
+                  {code}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <Label>Salary floor (yearly)</Label>
+            <Input inputMode="numeric" value={salary} onChange={(event) => setSalary(event.target.value)} />
+          </div>
+        </div>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={internships} onChange={(event) => setInternships(event.target.checked)} />
+          Include internships
+        </label>
         <Label>Daily cap</Label>
         <Input type="number" min={1} max={25} value={cap} onChange={(event) => setCap(Number(event.target.value))} />
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={autoApply} onChange={(event) => setAutoApply(event.target.checked)} />
-          Auto-apply (off by default)
+          Auto-prepare dry runs (does not submit; live submit stays off unless the worker allows it)
         </label>
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={notify} onChange={(event) => setNotify(event.target.checked)} />

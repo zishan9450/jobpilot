@@ -11,10 +11,19 @@ import httpx
 
 from jobpilot.answers.bank import AnswerEntry
 from jobpilot.apply.detect import detect_ats
-from jobpilot.apply.runner import SUBMIT_PHRASE, apply_html
+from jobpilot.apply.forms import (
+    fetch_greenhouse_questions,
+    injection_note,
+    plan_from_questions,
+    redact_sensitive,
+    render_page,
+    screenshot_b64,
+)
+from jobpilot.apply.runner import SUBMIT_PHRASE, apply_html, build_plan
 from jobpilot.config import CompanySource, FeedSource, ProviderSettings
-from jobpilot.discover.pipeline import discover
+from jobpilot.discover.pipeline import catalog_rank, discover
 from jobpilot.models import JobPosting
+from jobpilot.profile import Profile
 from jobpilot.score.prefilter import hash_embed, profile_text
 from jobpilot.score.providers import LLMProvider, build_provider
 from jobpilot.score.rank import score_job
@@ -100,8 +109,15 @@ def run_discover(store: Store, settings: WorkerSettings, client: Any | None = No
         if source["kind"] in {"greenhouse", "lever", "ashby"}:
             companies.append(CompanySource(name=source["name"], ats=source["kind"], board=source["board"]))
         elif source["kind"] in {"rss", "json"} and source["url"]:
+            options = source["options"] if isinstance(source.get("options"), dict) else {}
             feeds.append(
-                FeedSource(name=source["name"], kind=source["kind"], url=source["url"], enabled=True)
+                FeedSource(
+                    name=source["name"],
+                    kind=source["kind"],
+                    url=source["url"],
+                    enabled=True,
+                    options=options,
+                )
             )
     view = SimpleNamespace(
         companies=tuple(companies),
@@ -109,19 +125,33 @@ def run_discover(store: Store, settings: WorkerSettings, client: Any | None = No
         discover_delay=settings.discover_delay,
         user_agent=settings.user_agent,
     )
-    stats = discover(view, _Catalog(store), limit=settings.discover_limit, client=client)
+    stats = discover(
+        view,
+        _Catalog(store),
+        limit=settings.discover_limit,
+        client=client,
+        rank=catalog_rank,
+    )
     store.mark_schedule("discover")
     log_event("discover.done", sources=len(stats.sources), inserted=stats.inserted)
     return {"sources": len(stats.sources), "inserted": stats.inserted}
 
 
-def score_user(store: Store, user_id: str, settings: WorkerSettings) -> dict[str, int]:
+def score_user(
+    store: Store,
+    user_id: str,
+    settings: WorkerSettings,
+    *,
+    rescore: bool = False,
+) -> dict[str, int]:
     profile = store.load_profile(user_id)
     if profile is None:
         return {"scored": 0, "reason": 0}
+    if not rescore:
+        rescore = store.preferences_newer_than_scores(user_id)
     embedding = hash_embed(profile_text(profile))
     store.save_profile_embedding(user_id, embedding)
-    jobs = store.shortlist_jobs(user_id, embedding, limit=200)
+    jobs = store.shortlist_jobs(user_id, embedding, limit=200, rescore=rescore)
     provider, source = provider_for(store, user_id, settings)
     scored = 0
     preliminary = [
@@ -190,6 +220,92 @@ def _fetch_html(url: str, settings: WorkerSettings) -> str:
         return ""
 
 
+def _form_plan(
+    job: JobPosting,
+    profile: Profile,
+    answers: list[AnswerEntry],
+    *,
+    cover: str,
+    resume_path: str,
+    html: str,
+    settings: WorkerSettings,
+) -> tuple[Any, dict[str, Any]]:
+    """Build a field plan from a public API, saved HTML, or headless Chromium.
+
+    Never clicks submit. A captcha stops the render.
+    """
+    plan, _execution = apply_html(
+        html,
+        url=job.url or "https://example.invalid/apply",
+        profile=profile,
+        answers=answers,
+        cover=cover,
+        resume_path=resume_path,
+        mode="dry-run",
+    )
+    notes: dict[str, Any] = {}
+    injection = injection_note(html)
+    if job.source == "greenhouse" and job.board and job.external_id and len(plan.fields) < 2:
+        try:
+            from jobpilot.discover.http import HttpxClient
+
+            client = HttpxClient(settings.user_agent)
+            try:
+                questions = fetch_greenhouse_questions(job.board, job.external_id, client)
+            finally:
+                client.close()
+            if questions:
+                plan = redact_sensitive(
+                    plan_from_questions(
+                        questions,
+                        url=job.url,
+                        ats="greenhouse",
+                        profile=profile,
+                        answers=answers,
+                        cover=cover,
+                        resume_path=resume_path,
+                    )
+                )
+                notes["form_source"] = "greenhouse_questions"
+        except Exception as exc:
+            log_event("form.api_failed", job_id=job.id, error=type(exc).__name__)
+    if not plan.fields and not plan.human_challenge and job.url:
+        try:
+            rendered, shot, challenge = render_page(job.url)
+            page_note = injection_note(rendered)
+            injection = injection or page_note
+            if challenge:
+                plan = redact_sensitive(
+                    build_plan(
+                        rendered,
+                        url=job.url,
+                        profile=profile,
+                        answers=answers,
+                        cover=cover,
+                        resume_path=resume_path,
+                    )
+                )
+            else:
+                plan, _execution = apply_html(
+                    rendered,
+                    url=job.url,
+                    profile=profile,
+                    answers=answers,
+                    cover=cover,
+                    resume_path=resume_path,
+                    mode="dry-run",
+                )
+            encoded = screenshot_b64(shot)
+            if encoded:
+                notes["screenshot_jpeg"] = encoded
+            notes["form_source"] = notes.get("form_source") or "playwright"
+        except Exception as exc:
+            log_event("form.browser_failed", job_id=job.id, error=type(exc).__name__)
+    if injection:
+        notes["prompt_injection"] = injection
+    return plan, notes
+
+
 def prepare_application(
     store: Store,
     user_id: str,
@@ -210,15 +326,17 @@ def prepare_application(
         return None
     page = html if html is not None else _fetch_html(job.url, settings)
     answers = _answers(store, user_id)
-    plan, _execution = apply_html(
-        page,
-        url=job.url or "https://example.invalid/apply",
-        profile=profile,
-        answers=answers,
+    plan, extra = _form_plan(
+        job,
+        profile,
+        answers,
         cover=record.cover_note,
         resume_path=record.resume_path,
-        mode="dry-run",
+        html=page,
+        settings=settings,
     )
+    review = _review_payload(plan)
+    review.update(extra)
     application_id = store.save_application(
         user_id,
         job,
@@ -233,7 +351,7 @@ def prepare_application(
         rejected_drafts=record.rejected_drafts,
         used_fallback=record.used_fallback,
         bullet_ids=record.bullet_ids,
-        review=_review_payload(plan),
+        review=review,
     )
     for question in plan.unknown_questions:
         store.queue_question(user_id, job.id, application_id, question, normalize_question(question))
@@ -299,14 +417,17 @@ def _maybe_auto_apply(store: Store, user_id: str, application_id: str, settings:
     )
 
 
-def product_status(execution_status: str) -> str:
+def product_status(execution_status: str, *, current: str | None = None) -> str:
+    """A dry run stays in review. Only a real submit marks the row approved-or-submitted."""
     if execution_status == "submitted":
         return "submitted"
     if execution_status in {"needs_human", "needs_answers"}:
         return "needs_you"
     if execution_status == "manual":
         return "manual"
-    return "approved"
+    if current == "approved":
+        return "approved"
+    return "prepared"
 
 
 def run_apply(
@@ -408,7 +529,7 @@ def run_apply(
             execution_status = execution.status
     else:
         execution_status = execution.status
-    status = product_status(execution_status)
+    status = product_status(execution_status, current=str(application["status"]))
     review = _review_payload(plan, execution)
     store.record_apply(
         user_id,
@@ -475,8 +596,14 @@ def JsonViolations(violations: list[Any]) -> Any:
     return Json([item.as_dict() for item in violations])
 
 
-def refresh_user(store: Store, user_id: str, settings: WorkerSettings) -> dict[str, int]:
-    scored = score_user(store, user_id, settings)
+def refresh_user(
+    store: Store,
+    user_id: str,
+    settings: WorkerSettings,
+    *,
+    rescore: bool = False,
+) -> dict[str, int]:
+    scored = score_user(store, user_id, settings, rescore=rescore)
     prepared = prepare_top(store, user_id, settings)
     return {"scored": int(scored.get("scored", 0)), "prepared": prepared}
 

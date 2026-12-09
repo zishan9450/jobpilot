@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 
 from jobpilot.models import JobPosting
 from jobpilot.profile import Profile
+from jobpilot.score.money import salary_below_floor
+from jobpilot.score.places import job_is_remote, location_hits
 from jobpilot.textutil import phrase_hit, tokens
 
 _YEARS_PLUS = re.compile(r"(?i)(\d+)\s*\+\s*years")
@@ -24,10 +26,7 @@ _REQUIREMENT_WINDOW = (
     "you will have",
 )
 _ONSITE = re.compile(r"(?i)\b(on-?site only|no remote|onsite required|in[- ]office only)\b")
-_SALARY = re.compile(
-    r"(?i)(?:salary|compensation|pay range|base pay|base salary)[^\n$]{0,48}"
-    r"\$?\s*(\d{2,3})(?:,(\d{3}))?\s*(k)?"
-)
+_INTERN = re.compile(r"(?i)\bintern(ship)?\b")
 
 
 @dataclass
@@ -104,17 +103,22 @@ def _company_eq(left: str, right: str) -> bool:
     return left.casefold().strip() == right.casefold().strip()
 
 
-def _salary_ceiling(text: str) -> int | None:
-    """Highest explicitly labeled salary in the posting, if one is stated."""
-    found: list[int] = []
-    for match in _SALARY.finditer(text):
-        number = int(match.group(1) + (match.group(2) or ""))
-        if match.group(3):
-            number *= 1000
-        elif number < 1000:
-            number *= 1000
-        found.append(number)
-    return max(found) if found else None
+def _wants_internships(profile: Profile) -> bool:
+    blob = " ".join(profile.preferences.target_titles + profile.preferences.seniority).casefold()
+    return "intern" in blob
+
+
+def _location_miss(profile: Profile, job: JobPosting) -> bool:
+    places = profile.preferences.locations
+    if not places:
+        return False
+    haystack = f"{job.location}\n{job.title}"
+    if location_hits(places, haystack):
+        return False
+    remote_pref = profile.preferences.remote
+    if job_is_remote(job.location, job.remote) and remote_pref is not False:
+        return False
+    return True
 
 
 def prefilter(profile: Profile, job: JobPosting, *, threshold: float) -> PrefilterResult:
@@ -124,11 +128,15 @@ def prefilter(profile: Profile, job: JobPosting, *, threshold: float) -> Prefilt
     for company in profile.preferences.exclude_companies:
         if _company_eq(company, job.company):
             dealbreakers.append(f"excluded company {job.company}")
-    floor = profile.preferences.salary_floor
-    if floor is not None:
-        ceiling = _salary_ceiling(blob)
-        if ceiling is not None and ceiling < floor:
-            dealbreakers.append(f"stated salary {ceiling} is below the floor of {floor}")
+    salary_reason = salary_below_floor(
+        blob,
+        profile.preferences.salary_floor,
+        profile.preferences.salary_currency,
+    )
+    if salary_reason:
+        dealbreakers.append(salary_reason)
+    if _INTERN.search(job.title) and not _wants_internships(profile):
+        dealbreakers.append("internship (not requested)")
     for phrase in profile.preferences.dealbreakers:
         if phrase_hit(phrase, blob):
             dealbreakers.append(phrase)
@@ -141,7 +149,7 @@ def prefilter(profile: Profile, job: JobPosting, *, threshold: float) -> Prefilt
     matched = [skill for skill in profile.skills if skill_hit(skill, blob)]
     skill_recall = len(matched) / len(profile.skills) if profile.skills else 0.0
     titles = title_score(profile.preferences.target_titles, job.title)
-    keyword = 0.65 * skill_recall + 0.35 * titles
+    keyword = 0.45 * skill_recall + 0.55 * titles if profile.preferences.target_titles else skill_recall
     embedding = cosine(hash_embed(profile_text(profile)), hash_embed(blob))
     score = 0.8 * keyword + 0.2 * embedding
 
@@ -149,15 +157,16 @@ def prefilter(profile: Profile, job: JobPosting, *, threshold: float) -> Prefilt
         reasons.append("skills: " + ", ".join(matched))
     if titles >= 0.6:
         reasons.append(f"title overlap {titles:.2f}")
-    location_bonus = False
-    location_blob = f"{job.location} {job.title}".casefold()
-    for place in profile.preferences.locations:
-        if place.casefold() in location_blob:
-            location_bonus = True
-            break
+    location_bonus = location_hits(profile.preferences.locations, f"{job.location}\n{job.title}")
+    if not dealbreakers and _location_miss(profile, job):
+        reasons.append("location is outside the preferred cities and is not remote")
+        return PrefilterResult(0.0, keyword, embedding, "filtered", reasons, [], matched)
     if location_bonus and not dealbreakers:
-        score = min(1.0, score + 0.05)
+        score = min(1.0, score + 0.12)
         reasons.append("location matches a preference")
+    if profile.preferences.target_titles and titles == 0 and not dealbreakers:
+        score *= 0.45
+        reasons.append("title does not match the preferred titles")
     if any(_company_eq(company, job.company) for company in profile.preferences.include_companies):
         if not dealbreakers:
             score = min(1.0, score + 0.05)

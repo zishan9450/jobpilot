@@ -9,6 +9,7 @@ from typing import Protocol
 
 from jobpilot.answers.bank import AnswerEntry, import_answers, resolve_question
 from jobpilot.apply.detect import detect_ats
+from jobpilot.apply.forms import redact_sensitive
 from jobpilot.apply.mapping import ApplyPlan, FieldPlan, map_fields
 from jobpilot.config import Settings
 from jobpilot.db import Database, utc_now
@@ -209,13 +210,15 @@ def apply_html(
     confirm: str | None = None,
     filler: MemoryFiller | None = None,
 ) -> tuple[ApplyPlan, ApplyExecution]:
-    plan = build_plan(
-        html,
-        url=url,
-        profile=profile,
-        answers=answers,
-        cover=cover,
-        resume_path=resume_path,
+    plan = redact_sensitive(
+        build_plan(
+            html,
+            url=url,
+            profile=profile,
+            answers=answers,
+            cover=cover,
+            resume_path=resume_path,
+        )
     )
     execution = execute_plan(plan, filler or MemoryFiller(), mode=mode, confirm=confirm)
     return plan, execution
