@@ -28,6 +28,8 @@ class PlaywrightFiller:
         self.page = page
         self.actions: list[tuple[str, str, str | None]] = []
         self.submitted = False
+        self.confirmation_html = ""
+        self.screenshot: bytes | None = None
 
     def fill(self, selector: str, value: str) -> None:
         self._refuse_password(selector)
@@ -53,6 +55,15 @@ class PlaywrightFiller:
         self.page.click(selector)  # type: ignore[attr-defined]
         self.submitted = True
         self.actions.append(("submit", selector, None))
+        try:
+            self.page.wait_for_load_state("domcontentloaded", timeout=8000)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        self.confirmation_html = self.page.content()  # type: ignore[attr-defined]
+        try:
+            self.screenshot = self.page.screenshot(type="jpeg", quality=40)  # type: ignore[attr-defined]
+        except Exception:
+            self.screenshot = None
 
     @staticmethod
     def _refuse_password(selector: str) -> None:
@@ -75,6 +86,7 @@ def run_browser(
     cover: str,
     resume_path: str,
     settings: Settings,
+    standing: object | None = None,
     mode: str,
     confirm: str | None,
     headed: bool = False,
@@ -99,6 +111,7 @@ def run_browser(
         answers=answers,
         cover=cover,
         resume_path=resume_path,
+        standing=standing,
     )
 
     with sync_playwright() as playwright:
@@ -158,13 +171,17 @@ def run_browser(
                 answers=answers,
                 cover=cover,
                 resume_path=resume_path,
+                standing=standing,
             )
             if live.human_challenge or not live.supported:
                 context.close()
                 browser.close()
                 status = "needs_human" if live.human_challenge else "manual"
                 return live, ApplyExecution(False, status, live.human_challenge or live.manual_reason, [])
-            execution = execute_plan(live, PlaywrightFiller(page), mode=mode, confirm=confirm)
+            filler = PlaywrightFiller(page)
+            execution = execute_plan(live, filler, mode=mode, confirm=confirm)
+            execution.confirmation_html = filler.confirmation_html
+            execution.screenshot = filler.screenshot
             state.parent.mkdir(parents=True, exist_ok=True)
             context.storage_state(path=str(state))
             context.close()

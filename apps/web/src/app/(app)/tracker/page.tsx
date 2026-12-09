@@ -10,7 +10,7 @@ export default async function TrackerPage() {
   if (profile?.onboarding_step !== "done") redirect("/onboarding");
   const { data } = await supabase
     .from("applications")
-    .select("id, company, title, url, status, notes, source")
+    .select("id, company, title, url, status, notes, source, review")
     .order("updated_at", { ascending: false });
   return (
     <div>

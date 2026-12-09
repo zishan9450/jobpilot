@@ -10,7 +10,7 @@ export default async function QuestionsPage() {
   if (profile?.onboarding_step !== "done") redirect("/onboarding");
   const { data } = await supabase
     .from("pending_questions")
-    .select("id, question")
+    .select("id, question, application_id")
     .eq("status", "pending")
     .order("created_at", { ascending: false });
   return (

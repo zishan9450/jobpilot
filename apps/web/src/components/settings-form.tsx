@@ -28,6 +28,11 @@ export function SettingsForm({
     exclude_companies: string[];
     daily_application_cap: number;
     auto_apply: boolean;
+    auto_submit: boolean;
+    auto_submit_min_score: number;
+    company_cooldown_days: number;
+    ats_allowlist: Array<"greenhouse" | "ashby" | "lever">;
+    pause_all: boolean;
     min_score: number;
   };
   notifyEmail: boolean;
@@ -39,6 +44,11 @@ export function SettingsForm({
   const [currency, setCurrency] = useState(preferences.salary_currency || "INR");
   const [internships, setInternships] = useState(preferences.seniority.some((item) => item.toLowerCase().includes("intern")));
   const [autoApply, setAutoApply] = useState(preferences.auto_apply);
+  const [autoSubmit, setAutoSubmit] = useState(preferences.auto_submit);
+  const [submitScore, setSubmitScore] = useState(preferences.auto_submit_min_score);
+  const [cooldown, setCooldown] = useState(preferences.company_cooldown_days);
+  const [pauseAll, setPauseAll] = useState(preferences.pause_all);
+  const [allowlist, setAllowlist] = useState(preferences.ats_allowlist);
   const [notify, setNotify] = useState(notifyEmail);
   const [titles, setTitles] = useState(preferences.titles.join(", "));
   const [apiKey, setApiKey] = useState("");
@@ -60,6 +70,11 @@ export function SettingsForm({
       exclude_companies: preferences.exclude_companies,
       daily_application_cap: cap,
       auto_apply: autoApply,
+      auto_submit: autoSubmit,
+      auto_submit_min_score: submitScore,
+      company_cooldown_days: cooldown,
+      ats_allowlist: allowlist,
+      pause_all: pauseAll,
       max_years_required: null,
       min_score: preferences.min_score,
       notify_email: notify,
@@ -75,6 +90,11 @@ export function SettingsForm({
         titles: parsed.data.titles,
         daily_application_cap: parsed.data.daily_application_cap,
         auto_apply: parsed.data.auto_apply,
+        auto_submit: parsed.data.auto_submit,
+        auto_submit_min_score: parsed.data.auto_submit_min_score,
+        company_cooldown_days: parsed.data.company_cooldown_days,
+        ats_allowlist: parsed.data.ats_allowlist,
+        pause_all: parsed.data.pause_all,
         salary_floor: parsed.data.salary_floor,
         salary_currency: parsed.data.salary_currency,
         seniority: parsed.data.seniority,
@@ -172,8 +192,37 @@ export function SettingsForm({
         <Input type="number" min={1} max={25} value={cap} onChange={(event) => setCap(Number(event.target.value))} />
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={autoApply} onChange={(event) => setAutoApply(event.target.checked)} />
-          Auto-prepare dry runs (does not submit; live submit stays off unless the worker allows it)
+          Auto-prepare dry runs
         </label>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={autoSubmit} onChange={(event) => setAutoSubmit(event.target.checked)} />
+          Auto-submit when every gate passes
+        </label>
+        <Label>Auto-submit minimum score</Label>
+        <Input type="number" min={0} max={1} step={0.01} value={submitScore} onChange={(event) => setSubmitScore(Number(event.target.value))} />
+        <Label>Days between applications to the same company</Label>
+        <Input type="number" min={1} max={365} value={cooldown} onChange={(event) => setCooldown(Number(event.target.value))} />
+        <div className="flex flex-wrap gap-3 text-sm">
+          {(["greenhouse", "ashby", "lever"] as const).map((ats) => (
+            <label key={ats} className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={allowlist.includes(ats)}
+                onChange={(event) =>
+                  setAllowlist(event.target.checked ? [...allowlist, ats] : allowlist.filter((item) => item !== ats))
+                }
+              />
+              {ats}
+            </label>
+          ))}
+        </div>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={pauseAll} onChange={(event) => setPauseAll(event.target.checked)} />
+          Pause all submission
+        </label>
+        <p className="text-sm text-muted-foreground">
+          Auto-submit also needs JOBPILOT_ALLOW_LIVE_SUBMIT=1 on the worker. Approve and type SUBMIT still sends one application yourself.
+        </p>
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={notify} onChange={(event) => setNotify(event.target.checked)} />
           Email me when packets are ready

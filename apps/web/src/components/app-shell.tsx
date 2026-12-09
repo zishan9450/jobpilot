@@ -8,6 +8,7 @@ const LINKS = [
   ["Answers", "/answers"],
   ["Questions", "/questions"],
   ["Settings", "/settings"],
+  ["My answers", "/settings/answers"],
 ] as const;
 
 export function AppShell({ email, children }: { email: string; children: ReactNode }) {

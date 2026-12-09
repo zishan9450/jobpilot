@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
+from jobpilot.apply.standing import StandingAnswers, sensitive_json
 from jobpilot.worker.crypto import decrypt_secret, encrypt_secret, hint
 from jobpilot.worker.log import configure_logging, log_event
 from jobpilot.worker.queue import process_available
@@ -22,6 +23,21 @@ _secret_hits: dict[str, list[float]] = defaultdict(list)
 
 class SecretBody(BaseModel):
     api_key: str = Field(min_length=12, max_length=300)
+
+
+class StandingBody(BaseModel):
+    links: dict[str, str] = Field(default_factory=dict)
+    notice_period: str = ""
+    relocate: dict[str, bool] = Field(default_factory=dict)
+    pronouns: str = ""
+    years_experience: str = ""
+    current_ctc: str = ""
+    expected_ctc: str = ""
+    ctc_currency: str = "INR"
+    india_authorized: str = ""
+    other_authorization: str = ""
+    sponsorship: str = ""
+    demographic: dict[str, str] = Field(default_factory=dict)
 
 
 def _limit(user_id: str, maximum: int = 8, window: float = 3600) -> None:
@@ -136,6 +152,112 @@ def write_secret(body: SecretBody, authorization: str | None = Header(default=No
         raise HTTPException(status_code=500, detail="secret was not stored")
     log_event("secret.saved", user_id=user_id)
     return {"hint": fingerprint}
+
+
+def _standing_view(row: dict | None, settings: WorkerSettings) -> dict[str, object]:
+    if row is None:
+        return {
+            "links": {},
+            "notice_period": "",
+            "relocate": {},
+            "pronouns": "",
+            "years_experience": "",
+            "current_ctc": "",
+            "expected_ctc": "",
+            "ctc_currency": "INR",
+            "india_authorized": "",
+            "other_authorization": "",
+            "sponsorship": "",
+            "demographic": {},
+        }
+    standing = StandingAnswers.from_parts(
+        links=row.get("links") if isinstance(row.get("links"), dict) else {},
+        notice_period=str(row.get("notice_period") or ""),
+        relocate=row.get("relocate") if isinstance(row.get("relocate"), dict) else {},
+        pronouns=str(row.get("pronouns") or ""),
+        years_experience=str(row.get("years_experience") or ""),
+        sensitive={},
+    )
+    ciphertext = row.get("sensitive_ciphertext")
+    if ciphertext and settings.encryption_key:
+        from jobpilot.apply.standing import parse_sensitive
+
+        standing = StandingAnswers.from_parts(
+            links=standing.links,
+            notice_period=standing.notice_period,
+            relocate=standing.relocate,
+            pronouns=standing.pronouns,
+            years_experience=standing.years_experience,
+            sensitive=parse_sensitive(decrypt_secret(str(ciphertext), settings.encryption_key)),
+        )
+    return {
+        "links": standing.links,
+        "notice_period": standing.notice_period,
+        "relocate": standing.relocate,
+        "pronouns": standing.pronouns,
+        "years_experience": standing.years_experience,
+        "current_ctc": standing.current_ctc,
+        "expected_ctc": standing.expected_ctc,
+        "ctc_currency": standing.ctc_currency,
+        "india_authorized": standing.india_authorized,
+        "other_authorization": standing.other_authorization,
+        "sponsorship": standing.sponsorship,
+        "demographic": standing.demographic,
+    }
+
+
+@app.get("/v1/standing")
+def read_standing(authorization: str | None = Header(default=None)) -> dict[str, object]:
+    settings: WorkerSettings = app.state.settings
+    user_id = _user_id(authorization, settings)
+    with connect(settings.database_url) as conn:
+        row = Store(conn).standing_row(user_id)
+    return _standing_view(row, settings)
+
+
+@app.post("/v1/standing")
+def write_standing(body: StandingBody, authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    settings: WorkerSettings = app.state.settings
+    user_id = _user_id(authorization, settings)
+    standing = StandingAnswers.from_parts(
+        links=body.links,
+        notice_period=body.notice_period,
+        relocate=body.relocate,
+        pronouns=body.pronouns,
+        years_experience=body.years_experience,
+        sensitive={
+            "current_ctc": body.current_ctc,
+            "expected_ctc": body.expected_ctc,
+            "ctc_currency": body.ctc_currency,
+            "india_authorized": body.india_authorized,
+            "other_authorization": body.other_authorization,
+            "sponsorship": body.sponsorship,
+            "demographic": body.demographic,
+        },
+    )
+    sensitive = standing.sensitive_payload()
+    has_secret = any(
+        str(value).strip()
+        for key, value in sensitive.items()
+        if key != "demographic" and key != "ctc_currency"
+    ) or any(str(value).strip() for value in body.demographic.values())
+    ciphertext = None
+    if has_secret:
+        if not settings.encryption_key:
+            raise HTTPException(status_code=503, detail="APP_ENCRYPTION_KEY is not set")
+        ciphertext = encrypt_secret(sensitive_json(sensitive), settings.encryption_key)
+    with connect(settings.database_url) as conn:
+        Store(conn).save_standing(
+            user_id,
+            links=standing.links,
+            notice_period=standing.notice_period,
+            relocate=standing.relocate,
+            pronouns=standing.pronouns,
+            years_experience=standing.years_experience,
+            sensitive_ciphertext=ciphertext,
+        )
+    log_event("standing.saved", user_id=user_id)
+    return {"saved": True}
 
 
 @app.delete("/v1/secrets")

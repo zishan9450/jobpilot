@@ -14,6 +14,7 @@ from typing import Any
 from jobpilot.answers.bank import AnswerEntry, match_question
 from jobpilot.apply.detect import detect_challenge
 from jobpilot.apply.mapping import ApplyPlan, FieldPlan, _option_match, _profile_key, _profile_value
+from jobpilot.apply.standing import StandingAnswers, answer_for_label, is_sensitive_label
 from jobpilot.profile import Profile
 
 _INJECTION = re.compile(
@@ -21,16 +22,8 @@ _INJECTION = re.compile(
     r"disregard (the )?(above|previous)|you are now (a |an )?(assistant|model)|"
     r"system prompt|developer message)"
 )
-_SENSITIVE = re.compile(
-    r"(?i)(salary|ctc|\bpay\b|compensation|package|stipend|"
-    r"authori[sz]ed to work|work authori|sponsorship|\bvisa\b|"
-    r"gender|race|ethnic|veteran|disability|pronoun|self-identify|"
-    r"demographic|equal employment|eeo|veteran status)"
-)
-
-
 def sensitive_label(label: str) -> bool:
-    return _SENSITIVE.search(label or "") is not None
+    return is_sensitive_label(label)
 
 
 def injection_note(text: str) -> str | None:
@@ -43,7 +36,12 @@ def redact_sensitive(plan: ApplyPlan) -> ApplyPlan:
     """Clear values the product must not invent or auto-send."""
     fields: list[FieldPlan] = []
     for field in plan.fields:
-        if field.label and sensitive_label(field.label) and field.action not in {"consent"}:
+        if (
+            field.label
+            and sensitive_label(field.label)
+            and field.action not in {"consent"}
+            and not (field.value and field.source in {"standing", "answer_bank"})
+        ):
             fields.append(
                 FieldPlan(
                     field.selector,
@@ -112,6 +110,7 @@ def plan_from_questions(
         cover: str,
         resume_path: str,
         cover_path: str = "",
+        standing: StandingAnswers | None = None,
 ) -> ApplyPlan:
     """Map a public question payload (Greenhouse-style) onto a dry-run plan."""
     fields: list[FieldPlan] = []
@@ -130,6 +129,16 @@ def plan_from_questions(
         options = [item for item in options if item]
         selector = name
         if sensitive_label(label):
+            saved = answer_for_label(standing, label)
+            bank = match_question(label, answers)
+            source = "standing"
+            if not saved and bank is not None:
+                saved = bank.answer
+                source = "answer_bank"
+            if saved:
+                fields.append(FieldPlan(selector, label, kind, "fill", saved, source))
+                continue
+            unknown.append(label)
             fields.append(FieldPlan(selector, label, kind, "review", None, "needs you", question=label))
             continue
         key = _profile_key(label)

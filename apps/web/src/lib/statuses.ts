@@ -3,6 +3,7 @@ export const TRACKER_STATUSES = [
   "approved",
   "needs_you",
   "submitted",
+  "submit_unconfirmed",
   "interviewing",
   "offer",
   "rejected",
@@ -17,6 +18,7 @@ export const STATUS_LABEL: Record<string, string> = {
   prepared: "Prepared",
   approved: "Approved",
   submitted: "Submitted",
+  submit_unconfirmed: "Submit unconfirmed",
   interviewing: "Interviewing",
   offer: "Offer",
   rejected: "Rejected",
@@ -53,6 +55,9 @@ export function canSubmit(application: {
 export function dryRunHeadline(result: { submitted?: boolean; status?: string; blocked_reason?: string | null } | null) {
   if (!result) return "No apply result yet.";
   if (result.submitted) return "Submitted to the employer.";
+  if (result.status === "submit_unconfirmed") {
+    return result.blocked_reason || "Submit was clicked, but the confirmation page was not recognised. It will not be retried.";
+  }
   if (result.status === "needs_answers" || result.status === "needs_human") {
     return result.blocked_reason || "The worker stopped and left this for you.";
   }

@@ -11,6 +11,8 @@ from typing import Any
 import httpx
 
 from jobpilot.answers.bank import AnswerEntry
+from jobpilot.apply.audit import redact_audit_fields
+from jobpilot.apply.confirm import confirmation_text, job_still_open
 from jobpilot.apply.detect import detect_ats
 from jobpilot.apply.forms import (
     application_url,
@@ -22,7 +24,9 @@ from jobpilot.apply.forms import (
     render_page,
     screenshot_b64,
 )
+from jobpilot.apply.policy import SubmitContext, decide
 from jobpilot.apply.runner import SUBMIT_PHRASE, MemoryFiller, apply_html, execute_plan
+from jobpilot.apply.standing import StandingAnswers, parse_sensitive
 from jobpilot.config import CompanySource, FeedSource, ProviderSettings
 from jobpilot.discover.ashby import ashby_url, parse_ashby
 from jobpilot.discover.greenhouse import greenhouse_url, parse_greenhouse
@@ -38,6 +42,7 @@ from jobpilot.score.providers import LLMProvider, build_provider
 from jobpilot.score.rank import score_job
 from jobpilot.tailor.pipeline import tailor_job
 from jobpilot.textutil import normalize_question, safe_id
+from jobpilot.worker.crypto import EncryptionError, decrypt_secret
 from jobpilot.worker.extract import extract_facts, text_from_pdf
 from jobpilot.worker.log import log_event
 from jobpilot.worker.notify import build_notifier
@@ -303,6 +308,30 @@ def _fetch_html(url: str, settings: WorkerSettings) -> str:
         return ""
 
 
+def load_standing(store: Store, user_id: str, settings: WorkerSettings) -> StandingAnswers | None:
+    """Decrypt standing answers in memory. The ciphertext and the values are not logged."""
+    row = store.standing_row(user_id)
+    if row is None:
+        return None
+    sensitive: dict[str, object] = {}
+    ciphertext = row.get("sensitive_ciphertext")
+    if ciphertext and settings.encryption_key:
+        try:
+            sensitive = parse_sensitive(decrypt_secret(str(ciphertext), settings.encryption_key))
+        except EncryptionError:
+            sensitive = {}
+    links = row.get("links") if isinstance(row.get("links"), dict) else {}
+    relocate = row.get("relocate") if isinstance(row.get("relocate"), dict) else {}
+    return StandingAnswers.from_parts(
+        links=links,
+        notice_period=str(row.get("notice_period") or ""),
+        relocate=relocate,
+        pronouns=str(row.get("pronouns") or ""),
+        years_experience=str(row.get("years_experience") or ""),
+        sensitive=sensitive,
+    )
+
+
 def _attach_render(
     job: JobPosting,
     plan: Any,
@@ -311,6 +340,7 @@ def _attach_render(
     answers: list[AnswerEntry],
     cover: str,
     resume_path: str,
+    standing: StandingAnswers | None = None,
 ) -> Any:
     """Open the real application URL for a screenshot, and for fields when the API had none."""
     target = application_url(job.source, job.url)
@@ -336,6 +366,7 @@ def _attach_render(
             cover=cover,
             resume_path=resume_path,
             mode="dry-run",
+            standing=standing,
         )
         plan.fields = dedupe_fields(plan.fields)
         notes["form_source"] = "playwright"
@@ -356,6 +387,7 @@ def _form_plan(
     html: str,
     settings: WorkerSettings,
     render: bool = True,
+    standing: StandingAnswers | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Build a field plan from a public API, saved HTML, or headless Chromium.
 
@@ -383,6 +415,7 @@ def _form_plan(
                     cover=cover,
                     resume_path=resume_path,
                     cover_path=cover_path,
+                    standing=standing,
                 )
                 notes["form_source"] = "greenhouse_questions"
         except Exception as exc:
@@ -396,13 +429,14 @@ def _form_plan(
             cover=cover,
             resume_path=resume_path,
             mode="dry-run",
+            standing=standing,
         )
         plan.fields = dedupe_fields(plan.fields)
         notes.setdefault("form_source", "html")
     else:
         plan = redact_sensitive(plan)
     if render and job.url:
-        plan = _attach_render(job, plan, notes, profile, answers, cover, resume_path)
+        plan = _attach_render(job, plan, notes, profile, answers, cover, resume_path, standing)
     if injection:
         notes["prompt_injection"] = notes.get("prompt_injection") or injection
     return plan, notes
@@ -442,6 +476,7 @@ def prepare_application(
         html=page,
         settings=settings,
         render=html is None,
+        standing=load_standing(store, user_id, settings),
     )
     review = _review_payload(plan)
     review.update(extra)
@@ -512,20 +547,118 @@ def _notify_prepared(store: Store, user_id: str, count: int, settings: WorkerSet
     store.notify(user_id, "matches_ready", {"count": count, "subject": subject}, channel)
 
 
+def _remember_hold(store: Store, user_id: str, application: dict[str, Any], reason: str) -> None:
+    review = application.get("review") if isinstance(application.get("review"), dict) else {}
+    review = {**review, "hold_reason": reason}
+    store.record_apply(
+        user_id,
+        str(application["id"]),
+        status=str(application["status"]),
+        ats=str(application.get("ats") or ""),
+        notes=str(application.get("notes") or ""),
+        review=review,
+        result=application.get("apply_result") if isinstance(application.get("apply_result"), dict) else review,
+        submitted=False,
+    )
+
+
+def _posting_open(url: str, settings: WorkerSettings) -> bool:
+    if not url:
+        return False
+    try:
+        response = httpx.get(
+            url,
+            timeout=20,
+            follow_redirects=True,
+            headers={"User-Agent": settings.user_agent},
+        )
+    except httpx.HTTPError:
+        return False
+    return job_still_open(response.status_code, response.text)
+
+
+def _submit_decision(
+    store: Store,
+    user_id: str,
+    application: dict[str, Any],
+    settings: WorkerSettings,
+    *,
+    source: str,
+    page: str,
+    plan: Any | None = None,
+    job_open: bool = True,
+) -> tuple[bool, str]:
+    flags = store.preferences_flags(user_id) or {}
+    review = application.get("review") if isinstance(application.get("review"), dict) else {}
+    challenge = None
+    if plan is not None and plan.human_challenge:
+        challenge = str(plan.human_challenge)
+    elif review.get("human_challenge"):
+        challenge = str(review.get("human_challenge"))
+    unanswered = 0
+    if plan is not None:
+        unanswered = len(plan.unknown_questions) + sum(
+            1 for field in plan.fields if field.action in {"review", "queue"}
+        )
+    elif review.get("unknown_questions"):
+        unanswered = len(review.get("unknown_questions") or [])
+    match = store.match_verdict(user_id, str(application.get("job_id") or "")) if application.get("job_id") else None
+    label = str(match["label"]) if match else "partial"
+    score = float(match["final_score"]) if match and match["final_score"] is not None else 0.0
+    allowlist = tuple(str(item) for item in (flags.get("ats_allowlist") or ["greenhouse", "ashby", "lever"]))
+    company = str(application.get("company") or "")
+    days = int(flags.get("company_cooldown_days") or 30)
+    job_id = str(application.get("job_id") or "")
+    already = application.get("status") in {"submitted", "submit_unconfirmed"} or (
+        bool(job_id) and store.has_submit_audit(user_id, job_id)
+    )
+    ctx = SubmitContext(
+        source=source,
+        policy_on=bool(flags.get("auto_submit")),
+        pause_all=bool(flags.get("pause_all")),
+        global_live=bool(settings.allow_live_submit),
+        label=label,
+        score=score,
+        min_score=float(flags.get("auto_submit_min_score") or 0.70),
+        unanswered=unanswered,
+        challenge=challenge,
+        prompt_injection=bool(review.get("prompt_injection") or injection_note(page)),
+        validation_ok=bool(application.get("validation_ok")),
+        submits_today=store.submits_today(user_id),
+        daily_cap=int(flags.get("daily_application_cap") or 5),
+        company_recent=store.company_recent(user_id, company, days) if company else False,
+        ats=str(application.get("ats") or (plan.ats if plan is not None else "")),
+        allowlist=allowlist,
+        job_open=job_open,
+        already_submitted=already,
+    )
+    return decide(ctx)
+
+
 def _maybe_auto_apply(store: Store, user_id: str, application_id: str, settings: WorkerSettings) -> None:
-    flags = store.preferences_flags(user_id)
-    if flags is None or not flags["auto_apply"]:
+    """Queue a live submit only when the policy already looks satisfied. The worker rechecks."""
+    flags = store.preferences_flags(user_id) or {}
+    application = store.get_application(user_id, application_id)
+    if application is None or application["status"] in {"submitted", "submit_unconfirmed"}:
         return
-    cap = int(flags["daily_application_cap"])
-    mode = "submit" if settings.allow_live_submit else "dry-run"
-    if mode == "submit" and store.submits_today(user_id) >= cap:
-        log_event("apply.capped", user_id=user_id)
+    if flags.get("auto_apply") and not flags.get("pause_all"):
+        store.enqueue(
+            "apply",
+            user_id,
+            {"application_id": application_id, "mode": "dry-run", "source": "auto"},
+            f"apply:{application_id}:dry-run",
+        )
+    if not flags.get("auto_submit"):
+        return
+    allowed, reason = _submit_decision(store, user_id, application, settings, source="auto", page="")
+    if not allowed:
+        _remember_hold(store, user_id, application, reason)
         return
     store.enqueue(
         "apply",
         user_id,
-        {"application_id": application_id, "mode": mode},
-        f"apply:{application_id}:{mode}",
+        {"application_id": application_id, "mode": "submit", "source": "auto"},
+        f"apply:{application_id}:submit",
     )
 
 
@@ -533,6 +666,8 @@ def product_status(execution_status: str, *, current: str | None = None) -> str:
     """A dry run stays in review. Only a real submit marks the row approved-or-submitted."""
     if execution_status == "submitted":
         return "submitted"
+    if execution_status == "submit_unconfirmed":
+        return "submit_unconfirmed"
     if execution_status in {"needs_human", "needs_answers"}:
         return "needs_you"
     if execution_status == "manual":
@@ -550,12 +685,13 @@ def run_apply(
     *,
     mode: str,
     html: str | None = None,
+    source: str = "manual",
 ) -> dict[str, Any]:
     application = store.get_application(user_id, application_id)
     if application is None:
         raise RuntimeError("application not found for this user")
-    if application["status"] == "submitted":
-        return {"status": "submitted", "skipped": True}
+    if application["status"] in {"submitted", "submit_unconfirmed"}:
+        return {"status": application["status"], "skipped": True}
     profile = store.load_profile(user_id)
     if profile is None:
         raise RuntimeError("locked profile missing")
@@ -563,17 +699,8 @@ def run_apply(
     url = (job.url if job else "") or application["url"]
     page = html if html is not None else _fetch_html(url, settings)
     wanted = mode if mode in {"dry-run", "submit"} else "dry-run"
-    if wanted == "submit" and not settings.allow_live_submit:
+    if wanted == "submit" and source != "auto" and application["status"] != "approved":
         wanted = "dry-run"
-    flags = store.preferences_flags(user_id)
-    cap = int(flags["daily_application_cap"]) if flags else 5
-    auto = bool(flags["auto_apply"]) if flags else False
-    approved = application["status"] in {"approved", "prepared", "needs_you"}
-    if wanted == "submit":
-        if not approved or (application["status"] == "prepared" and not auto):
-            wanted = "dry-run"
-        elif store.submits_today(user_id) >= cap:
-            wanted = "dry-run"
     confirm = SUBMIT_PHRASE if wanted == "submit" else None
     detection = detect_ats(url or "", page)
     destination = Path("data/tailored") / user_id / safe_id(application["job_id"] or application_id)
@@ -612,7 +739,24 @@ def run_apply(
         html=page,
         settings=settings,
         render=html is None and wanted != "submit",
+        standing=load_standing(store, user_id, settings),
     )
+    hold_reason = ""
+    if wanted == "submit":
+        posting_open = job_still_open(200, page) if html is not None else _posting_open(url, settings)
+        allowed, hold_reason = _submit_decision(
+            store,
+            user_id,
+            application,
+            settings,
+            source=source,
+            page=page,
+            plan=plan,
+            job_open=posting_open,
+        )
+        if not allowed:
+            wanted = "dry-run"
+            confirm = None
     execution = execute_plan(plan, MemoryFiller(), mode=wanted, confirm=confirm)
     live_ok = wanted == "submit" and (detection.supported or plan.supported) and not detection.challenge
     if live_ok and not plan.unknown_questions:
@@ -623,6 +767,8 @@ def run_apply(
                 storage_state_dir=settings.session_dir / user_id,
                 apply_timeout_ms=30000,
             )
+            if not store.claim_submit(user_id, application_id, application_id):
+                return {"status": application["status"], "skipped": True}
             plan, execution = run_browser(
                 html_path=None,
                 url=url,
@@ -635,10 +781,13 @@ def run_apply(
                 confirm=SUBMIT_PHRASE,
                 headed=False,
                 interactive=False,
+                standing=load_standing(store, user_id, settings),
             )
         except RuntimeError as exc:
+            store.clear_submit_claim(user_id, application_id)
             review = _review_payload(plan, execution)
             review["live_error"] = str(exc)
+            review["hold_reason"] = str(exc)
             store.record_apply(
                 user_id,
                 application_id,
@@ -662,6 +811,12 @@ def run_apply(
             execution_status = execution.status
     else:
         execution_status = execution.status
+    confirmation = confirmation_text(execution.confirmation_html) if execution.submitted else None
+    if execution.submitted and confirmation:
+        execution_status = "submitted"
+    elif execution.submitted:
+        execution_status = "submit_unconfirmed"
+        hold_reason = "submit was clicked but the confirmation page was not recognised"
     status = product_status(execution_status, current=str(application["status"]))
     previous = application["review"] if isinstance(application["review"], dict) else {}
     review = {**previous, **_review_payload(plan, execution)}
@@ -670,16 +825,50 @@ def run_apply(
             review[key] = extra[key]
         elif previous.get(key):
             review[key] = previous[key]
+    if hold_reason:
+        review["hold_reason"] = hold_reason
+    elif status in {"submitted", "submit_unconfirmed"}:
+        review.pop("hold_reason", None)
+    if execution.screenshot:
+        encoded = screenshot_b64(execution.screenshot)
+        if encoded:
+            review["screenshot_jpeg"] = encoded
+    if confirmation:
+        review["confirmation"] = confirmation
+    if status in {"submitted", "submit_unconfirmed"} and not store.has_submit_audit(
+        user_id, str(application.get("job_id") or application_id)
+    ):
+        store.insert_audit(
+            user_id,
+            application_id,
+            str(application.get("job_id") or ""),
+            str(application.get("company") or ""),
+            str(application.get("title") or ""),
+            url,
+            redact_audit_fields([asdict(item) for item in plan.fields]),
+            confirmation or review.get("hold_reason") or "",
+            "submitted" if status == "submitted" else "submit_unconfirmed",
+        )
+        _notify_submitted(
+            store,
+            user_id,
+            str(application.get("company") or ""),
+            str(application.get("title") or ""),
+            status,
+            settings,
+        )
     store.record_apply(
         user_id,
         application_id,
         status=status,
         ats=plan.ats,
-        notes=execution.blocked_reason or plan.manual_reason or "",
+        notes=hold_reason or execution.blocked_reason or plan.manual_reason or "",
         review=review,
         result=review,
-        submitted=execution.submitted,
+        submitted=status in {"submitted", "submit_unconfirmed"},
     )
+    if status not in {"submitted", "submit_unconfirmed"}:
+        store.clear_submit_claim(user_id, application_id)
     for question in plan.unknown_questions:
         store.queue_question(
             user_id,
@@ -733,6 +922,92 @@ def JsonViolations(violations: list[Any]) -> Any:
     from psycopg.types.json import Json
 
     return Json([item.as_dict() for item in violations])
+
+
+def _notify_submitted(
+    store: Store,
+    user_id: str,
+    company: str,
+    title: str,
+    status: str,
+    settings: WorkerSettings,
+) -> None:
+    subject = f"Application {status.replace('_', ' ')}: {title} at {company}"
+    body = f"{title} at {company} is {status.replace('_', ' ')}. Open Jobpilot for the confirmation."
+    channel = "in_app"
+    contact = store.profile_contact(user_id)
+    if contact and contact["notify_email"] and contact["email"]:
+        try:
+            build_notifier(settings).send(contact["email"], subject, body)
+            if settings.resend_api_key and settings.resend_from:
+                channel = "email"
+        except Exception as exc:
+            log_event("notify.failed", user_id=user_id, error=type(exc).__name__)
+    store.notify(user_id, "application_submitted", {"company": company, "title": title, "status": status}, channel)
+
+
+def replan_application(store: Store, user_id: str, application_id: str, settings: WorkerSettings) -> str:
+    """Rebuild a form plan after a standing answer arrives. Does not delete the application."""
+    application = store.get_application(user_id, application_id)
+    profile = store.load_profile(user_id)
+    if application is None or profile is None:
+        return "missing"
+    if application["status"] in {"submitted", "submit_unconfirmed"}:
+        return application["status"]
+    if store.pending_count(user_id, application_id) > 0:
+        return "needs_you"
+    job = store.get_job(application["job_id"]) if application["job_id"] else None
+    if job is None:
+        return "missing"
+    page = _fetch_html(job.url, settings)
+    plan, extra = _form_plan(
+        job,
+        profile,
+        _answers(store, user_id),
+        cover=application["cover_note"] or "",
+        resume_path="",
+        cover_path="",
+        html=page,
+        settings=settings,
+        render=False,
+        standing=load_standing(store, user_id, settings),
+    )
+    status = "prepared" if not plan.unknown_questions else "needs_you"
+    review = application["review"] if isinstance(application["review"], dict) else {}
+    review = {**review, **_review_payload(plan)}
+    review.update(extra)
+    review.pop("hold_reason", None)
+    store.record_apply(
+        user_id,
+        application_id,
+        status=status,
+        ats=plan.ats,
+        notes="",
+        review=review,
+        result=review,
+        submitted=False,
+    )
+    for question in plan.unknown_questions:
+        store.queue_question(user_id, job.id, application_id, question, normalize_question(question))
+    if status == "prepared":
+        _maybe_auto_apply(store, user_id, application_id, settings)
+    return status
+
+
+def send_digest(store: Store, user_id: str, settings: WorkerSettings) -> int:
+    rows = store.submissions_today(user_id)
+    if not rows:
+        return 0
+    lines = [f"- {row['title']} at {row['company']} ({row['outcome']})" for row in rows]
+    body = "Applications today:\n" + "\n".join(lines)
+    store.notify(user_id, "daily_digest", {"count": len(rows)}, "in_app")
+    contact = store.profile_contact(user_id)
+    if contact and contact["notify_email"] and contact["email"] and settings.resend_api_key:
+        try:
+            build_notifier(settings).send(contact["email"], "Jobpilot daily digest", body)
+        except Exception as exc:
+            log_event("notify.failed", user_id=user_id, error=type(exc).__name__)
+    return len(rows)
 
 
 def refresh_user(
