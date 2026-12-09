@@ -11,10 +11,20 @@ import base64
 import re
 from typing import Any
 
-from jobpilot.answers.bank import AnswerEntry, match_question
+from jobpilot.answers.bank import AnswerEntry
 from jobpilot.apply.detect import detect_challenge
-from jobpilot.apply.mapping import ApplyPlan, FieldPlan, _option_match, _profile_key, _profile_value
-from jobpilot.apply.standing import StandingAnswers, answer_for_label, is_sensitive_label
+from jobpilot.apply.mapping import (
+    ApplyPlan,
+    FieldPlan,
+    _profile_key,
+    _profile_value,
+    decline_option,
+    is_choice_kind,
+    is_option_only,
+    match_option,
+    resolve_answer,
+)
+from jobpilot.apply.standing import StandingAnswers, is_sensitive_label
 from jobpilot.profile import Profile
 
 _INJECTION = re.compile(
@@ -128,56 +138,59 @@ def plan_from_questions(
         options = [str(item.get("label") or item.get("value") or "") for item in (first.get("values") or [])]
         options = [item for item in options if item]
         selector = name
-        if sensitive_label(label):
-            saved = answer_for_label(standing, label)
-            bank = match_question(label, answers)
-            source = "standing"
-            if not saved and bank is not None:
-                saved = bank.answer
-                source = "answer_bank"
-            if saved:
-                fields.append(FieldPlan(selector, label, kind, "fill", saved, source))
-                continue
-            unknown.append(label)
-            fields.append(FieldPlan(selector, label, kind, "review", None, "needs you", question=label))
+        required = bool(question.get("required"))
+        if is_option_only(label):
+            fields.append(FieldPlan(selector, label, kind, "skip", None, "option"))
             continue
-        key = _profile_key(label)
-        if "file" in kind or key in {"resume", "cover"} and "file" in kind:
-            path = cover_path if key == "cover" or "cover" in label.casefold() else resume_path
+        if sensitive_label(label) and "consent" in label.casefold() and not is_choice_kind(kind):
+            fields.append(FieldPlan(selector, label, kind, "skip", None, "consent"))
+            continue
+        consent_words = ("privacy", "consent", "terms", "gdpr", "i agree")
+        if is_choice_kind(kind) and any(word in label.casefold() for word in consent_words):
+            if required:
+                fields.append(FieldPlan(selector, label, kind, "check", "Yes", "consent", label))
+            else:
+                fields.append(FieldPlan(selector, label, kind, "consent", None, "human", label))
+            continue
+        if "file" in kind:
+            path = cover_path if "cover" in label.casefold() else resume_path
             fields.append(FieldPlan(selector, label, "file", "upload", path, "profile"))
             continue
-        if key == "resume" or (key is None and "file" in kind and "cover" not in label.casefold()):
-            fields.append(FieldPlan(selector, label, "file", "upload", resume_path, "profile"))
+        key = _profile_key(label)
+        if key in {"resume", "cover"}:
+            path = cover_path or cover if key == "cover" else resume_path
+            fields.append(FieldPlan(selector, label, kind, "upload" if "file" in kind else "fill", path, "profile"))
             continue
-        if key == "cover" and "file" in kind:
-            fields.append(FieldPlan(selector, label, "file", "upload", cover_path or cover, "profile"))
-            continue
-        if key:
-            value = _profile_value(profile, key, cover)
-            if options and value:
-                option = _option_match(value, options)
-                if option:
-                    fields.append(FieldPlan(selector, label, kind, "select", option, "profile"))
-                    continue
-            if value:
-                fields.append(FieldPlan(selector, label, kind, "fill", value, "profile"))
+        profile_value = _profile_value(profile, key, cover) if key else ""
+        resolved = resolve_answer(label, profile, standing, answers)
+        value = profile_value or (resolved[0] if resolved else "")
+        source = "profile" if profile_value else (resolved[1] if resolved else "")
+        if is_choice_kind(kind):
+            option = None
+            if re.search(r"(?i)\b(gender|race|ethnic|veteran|disability|demographic)\b", label):
+                specific = value if value and "prefer not" not in value.casefold() else ""
+                option = match_option(specific, options) if specific else None
+                if option is None:
+                    option = decline_option(options)
+                    source = source or "standing"
+            elif value:
+                option = match_option(value, options)
+            if option:
+                fields.append(FieldPlan(selector, label, kind, "select", option, source or "standing", label))
                 continue
+            if value and not options:
+                fields.append(FieldPlan(selector, label, kind, "fill", value, source or "standing", label))
+                continue
+            unknown.append(label)
             fields.append(FieldPlan(selector, label, kind, "review", None, "needs you", label))
             continue
-        found = match_question(label, answers)
-        if found is None:
-            unknown.append(label)
-            fields.append(FieldPlan(selector, label, kind, "queue", None, "queued", label))
+        if value:
+            fields.append(FieldPlan(selector, label, kind, "fill", value, source or "profile", label))
             continue
-        if options:
-            option = _option_match(found.answer, options)
-            if option is None:
-                unknown.append(label)
-                fields.append(FieldPlan(selector, label, kind, "queue", None, "queued", label))
-                continue
-            fields.append(FieldPlan(selector, label, kind, "select", option, "answer_bank", label, found.score))
-            continue
-        fields.append(FieldPlan(selector, label, kind, "fill", found.answer, "answer_bank", label, found.score))
+        unknown.append(label)
+        action = "review" if sensitive_label(label) else "queue"
+        source_name = "needs you" if action == "review" else "queued"
+        fields.append(FieldPlan(selector, label, kind, action, None, source_name, label))
     fields = dedupe_fields(fields)
     return ApplyPlan(
         ats=ats,

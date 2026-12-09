@@ -10,7 +10,7 @@ from typing import Protocol
 from jobpilot.answers.bank import AnswerEntry, import_answers, resolve_question
 from jobpilot.apply.detect import detect_ats
 from jobpilot.apply.forms import redact_sensitive
-from jobpilot.apply.mapping import ApplyPlan, FieldPlan, map_fields
+from jobpilot.apply.mapping import ApplyPlan, FieldPlan, field_needs_answer, map_fields
 from jobpilot.config import Settings
 from jobpilot.db import Database, utc_now
 from jobpilot.models import ApplicationRecord, JobPosting
@@ -84,10 +84,8 @@ def submit_allowed(mode: str, confirm: str | None, plan: ApplyPlan) -> tuple[boo
         return False, f"paused for a person: {plan.human_challenge}"
     if not plan.supported:
         return False, plan.manual_reason or "unsupported ATS"
-    if plan.unknown_questions:
-        return False, "screening questions are waiting in the answer queue"
-    if any(item.action == "review" for item in plan.fields):
-        return False, "a field still needs a person to review it"
+    if any(field_needs_answer(item) for item in plan.fields):
+        return False, "a required field has no saved answer"
     if mode != "submit":
         return False, "dry-run stops before submit"
     if confirm != SUBMIT_PHRASE:
