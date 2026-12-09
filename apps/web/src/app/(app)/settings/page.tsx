@@ -8,7 +8,7 @@ export default async function SettingsPage() {
   const { data: profile } = await supabase.from("profiles").select("notify_email").single();
   const { data: preferences } = await supabase
     .from("preferences")
-    .select("titles, locations, remote, salary_floor, dealbreakers, exclude_companies, daily_application_cap, auto_apply, min_score")
+    .select("titles, locations, remote, salary_floor, salary_currency, seniority, dealbreakers, exclude_companies, daily_application_cap, auto_apply, min_score")
     .single();
   let hint: string | null = null;
   const worker = process.env.WORKER_URL;
@@ -40,6 +40,8 @@ export default async function SettingsPage() {
             locations: preferences?.locations ?? [],
             remote: preferences?.remote ?? "any",
             salary_floor: preferences?.salary_floor ?? null,
+            salary_currency: preferences?.salary_currency ?? "INR",
+            seniority: preferences?.seniority ?? [],
             dealbreakers: preferences?.dealbreakers ?? [],
             exclude_companies: preferences?.exclude_companies ?? [],
             daily_application_cap: preferences?.daily_application_cap ?? 5,

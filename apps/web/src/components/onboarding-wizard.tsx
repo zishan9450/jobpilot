@@ -8,6 +8,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { enqueueWork } from "@/lib/enqueue";
 import { createClient } from "@/lib/supabase/client";
+import { minuteKey } from "@/lib/utils";
 import { factsSchema, preferencesSchema, splitList, type FactsInput } from "@/lib/validation";
 
 type RoleDraft = {
@@ -78,6 +79,8 @@ export function OnboardingWizard({
   const [locations, setLocations] = useState(profile.location);
   const [remote, setRemote] = useState<"remote" | "hybrid" | "onsite" | "any">("any");
   const [salary, setSalary] = useState("");
+  const [currency, setCurrency] = useState("INR");
+  const [internships, setInternships] = useState(false);
   const [dealbreakers, setDealbreakers] = useState("");
   const [exclude, setExclude] = useState("");
   const [cap, setCap] = useState(5);
@@ -212,7 +215,8 @@ export function OnboardingWizard({
       locations: splitList(locations),
       remote,
       salary_floor: salary.trim() ? Number(salary) : null,
-      seniority: [],
+      salary_currency: currency,
+      seniority: internships ? ["intern"] : [],
       dealbreakers: splitList(dealbreakers),
       include_companies: [],
       exclude_companies: splitList(exclude),
@@ -236,6 +240,8 @@ export function OnboardingWizard({
           locations: parsed.data.locations,
           remote: parsed.data.remote,
           salary_floor: parsed.data.salary_floor,
+          salary_currency: parsed.data.salary_currency,
+          seniority: parsed.data.seniority,
           dealbreakers: parsed.data.dealbreakers,
           exclude_companies: parsed.data.exclude_companies,
           daily_application_cap: parsed.data.daily_application_cap,
@@ -246,7 +252,7 @@ export function OnboardingWizard({
       if (saved.error) throw new Error(saved.error.message);
       const stepped = await supabase.from("profiles").update({ onboarding_step: "done" }).eq("user_id", userId);
       if (stepped.error) throw new Error(stepped.error.message);
-      await enqueueWork("refresh", {}, `refresh:${userId}:${new Date().toISOString().slice(0, 16)}`);
+      await enqueueWork("refresh", { rescore: true }, minuteKey("refresh", userId));
       router.push("/dashboard");
       router.refresh();
     } catch (err) {
@@ -337,7 +343,7 @@ export function OnboardingWizard({
       {phase === "preferences" ? (
         <section className="mt-6 space-y-4">
           <p className="text-sm text-muted-foreground">
-            Auto-apply is off. Leave it off unless you want the worker to submit supported applications up to the daily cap.
+            Auto-apply stays off until you tick it. Live submission is off by default, so a tick only queues a dry run for you to review. It does not send an application.
           </p>
           <div>
             <Label>Target titles</Label>
@@ -360,9 +366,26 @@ export function OnboardingWizard({
               <option value="onsite">On-site</option>
             </select>
           </div>
-          <div>
-            <Label>Salary floor (optional, yearly)</Label>
-            <Input inputMode="numeric" value={salary} onChange={(event) => setSalary(event.target.value)} />
+          <div className="grid gap-3 sm:grid-cols-[8rem_1fr]">
+            <div>
+              <Label>Currency</Label>
+              <select
+                className="mt-1 h-10 w-full rounded-md border border-input bg-card px-3 text-sm"
+                value={currency}
+                onChange={(event) => setCurrency(event.target.value)}
+              >
+                <option value="INR">INR</option>
+                <option value="USD">USD</option>
+                <option value="EUR">EUR</option>
+                <option value="GBP">GBP</option>
+                <option value="SGD">SGD</option>
+                <option value="AED">AED</option>
+              </select>
+            </div>
+            <div>
+              <Label>Salary floor (optional, yearly)</Label>
+              <Input inputMode="numeric" value={salary} onChange={(event) => setSalary(event.target.value)} />
+            </div>
           </div>
           <div>
             <Label>Dealbreakers</Label>
@@ -377,8 +400,12 @@ export function OnboardingWizard({
             <Input type="number" min={1} max={25} value={cap} onChange={(event) => setCap(Number(event.target.value))} />
           </div>
           <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={internships} onChange={(event) => setInternships(event.target.checked)} />
+            Include internships
+          </label>
+          <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={autoApply} onChange={(event) => setAutoApply(event.target.checked)} />
-            Auto-apply supported roles up to the cap
+            Auto-prepare dry runs up to the daily cap (does not submit)
           </label>
           <Button type="button" disabled={pending} onClick={() => void savePreferences()}>
             Save and find matches

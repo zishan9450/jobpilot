@@ -11,11 +11,15 @@ export function RunPipeline({ userId }: { userId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
-  async function run() {
+  async function run(rescore: boolean) {
     setPending(true);
     setError(null);
     try {
-      await enqueueWork("refresh", {}, minuteKey("refresh", userId));
+      await enqueueWork(
+        "refresh",
+        { rescore },
+        minuteKey(rescore ? "rescore" : "refresh", userId),
+      );
       router.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start the pipeline");
@@ -25,9 +29,12 @@ export function RunPipeline({ userId }: { userId: string }) {
   }
 
   return (
-    <div>
-      <Button onClick={() => void run()} disabled={pending}>
+    <div className="flex flex-wrap gap-2">
+      <Button onClick={() => void run(false)} disabled={pending}>
         {pending ? "Queued…" : "Find jobs now"}
+      </Button>
+      <Button variant="outline" onClick={() => void run(true)} disabled={pending}>
+        Rescore
       </Button>
       {error ? <p className="mt-2 text-sm text-destructive">{error}</p> : null}
     </div>

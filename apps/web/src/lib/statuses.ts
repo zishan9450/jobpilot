@@ -47,7 +47,7 @@ export function canSubmit(application: {
   ats: string | null;
 }) {
   const supported = application.ats === "greenhouse" || application.ats === "lever" || application.ats === "ashby";
-  return application.validation_ok === true && supported && ["approved", "needs_you", "prepared"].includes(application.status);
+  return application.validation_ok === true && supported && application.status === "approved";
 }
 
 export function dryRunHeadline(result: { submitted?: boolean; status?: string; blocked_reason?: string | null } | null) {

@@ -38,7 +38,10 @@ def test_greenhouse_dry_run_fills_known_fields_and_does_not_submit(
     assert actions["#last_name"] == ("fill", "Shah")
     assert actions["#email"][1] == "avery.shah@example.com"
     assert actions["#resume"] == ("upload", "/tmp/avery-resume.md")
-    assert "Indian citizen" in (actions["#question_auth"][1] or "")
+    auth = next(field for field in plan.fields if field.selector == "#question_auth")
+    assert auth.action == "review"
+    assert auth.value is None
+    assert "#question_auth" not in actions
     assert "#question_why" not in actions
     assert "Why do you want to work here?" in plan.unknown_questions
     assert execution.status == "needs_answers"

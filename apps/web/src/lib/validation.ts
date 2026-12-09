@@ -79,10 +79,42 @@ export const openAiKeySchema = z.object({
 });
 
 export function splitList(value: string) {
-  return value
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
+  const parts: string[] = [];
+  let current = "";
+  let depth = 0;
+  for (const char of value) {
+    if (char === "(") depth += 1;
+    else if (char === ")" && depth > 0) depth -= 1;
+    else if (char === "," && depth === 0) {
+      if (current.trim()) parts.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+const INDIA_HINTS = [
+  "india",
+  "pune",
+  "hyderabad",
+  "bengaluru",
+  "bangalore",
+  "mumbai",
+  "bombay",
+  "delhi",
+  "gurugram",
+  "gurgaon",
+  "chennai",
+  "noida",
+  "kolkata",
+];
+
+export function defaultCurrency(locationText: string) {
+  const folded = locationText.toLowerCase();
+  return INDIA_HINTS.some((hint) => folded.includes(hint)) ? "INR" : "USD";
 }
 
 export type FactsInput = z.infer<typeof factsSchema>;

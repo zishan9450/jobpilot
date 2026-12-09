@@ -10,6 +10,13 @@ import { createClient } from "@/lib/supabase/client";
 import { minuteKey } from "@/lib/utils";
 
 type Field = { label?: string; action?: string; source?: string; value?: string | null };
+type Review = {
+  fields?: Field[];
+  unknown_questions?: string[];
+  screenshot_jpeg?: string;
+  prompt_injection?: string;
+  form_source?: string;
+};
 
 export function ApplicationReview({
   application,
@@ -24,7 +31,7 @@ export function ApplicationReview({
     resume_md: string | null;
     used_fallback: boolean | null;
     violations: Array<{ kind?: string; text?: string }> | null;
-    review: { fields?: Field[]; unknown_questions?: string[] } | null;
+    review: Review | null;
     apply_result: { submitted?: boolean; status?: string; blocked_reason?: string | null; url?: string } | null;
     url: string;
   };
@@ -113,20 +120,31 @@ export function ApplicationReview({
           Save and re-check
         </Button>
       </div>
+      {application.review?.prompt_injection ? (
+        <p className="text-sm text-destructive">{application.review.prompt_injection}</p>
+      ) : null}
+      {application.review?.screenshot_jpeg ? (
+        // Data URL produced by the worker. next/image does not optimize these.
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          alt="Rendered application form"
+          className="max-h-80 rounded-lg border border-border"
+          src={`data:image/jpeg;base64,${application.review.screenshot_jpeg}`}
+        />
+      ) : null}
       <div>
         <p className="text-sm font-medium">Answers</p>
-        <ul className="mt-2 space-y-1 text-sm">
+        <ul className="mt-2 divide-y divide-border rounded-lg border border-border bg-card text-sm">
           {(application.review?.fields ?? [])
-            .filter((field) => field.action === "fill" || field.action === "queue")
+            .filter((field) => field.action === "fill" || field.action === "queue" || field.action === "review" || field.action === "upload")
             .map((field, index) => (
-              <li key={index}>
-                <span className="text-muted-foreground">{field.label}: </span>
-                {field.value || "Needs an answer"}
+              <li key={index} className="px-3 py-2">
+                <span className="block text-muted-foreground">
+                  {field.label} {field.action === "review" ? "· needs you" : ""}
+                </span>
+                <span>{field.action === "review" ? "Left for you. Not guessed." : field.value || "Needs an answer"}</span>
               </li>
             ))}
-          {(application.review?.unknown_questions ?? []).map((question) => (
-            <li key={question}>Unanswered: {question}</li>
-          ))}
         </ul>
       </div>
       <div>
@@ -135,12 +153,27 @@ export function ApplicationReview({
       </div>
       <div className="flex flex-wrap gap-2">
         <Button disabled={pending || !canApprove(gate)} onClick={() => void act("dry-run")}>
-          Approve dry run
+          Run dry run
+        </Button>
+        <Button
+          variant="outline"
+          disabled={pending || !canApprove(gate)}
+          onClick={async () => {
+            setPending(true);
+            const supabase = createClient();
+            const { error: updateError } = await supabase.from("applications").update({ status: "approved" }).eq("id", application.id);
+            setPending(false);
+            if (updateError) setError(updateError.message);
+            else router.refresh();
+          }}
+        >
+          Approve
         </Button>
         <Button variant="outline" disabled={pending} onClick={() => void act("reject")}>
           Reject
         </Button>
       </div>
+      <p className="text-sm text-muted-foreground">A dry run fills the review and does not approve or submit.</p>
       {canSubmit(gate) ? (
         <div className="rounded-lg border border-border bg-card p-4">
           <p className="text-sm">Type SUBMIT to ask the worker to send this on {application.ats}. A login wall stops it and leaves you the link.</p>

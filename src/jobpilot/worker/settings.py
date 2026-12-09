@@ -63,7 +63,7 @@ def load_worker_settings() -> WorkerSettings:
         openai_model=(os.environ.get("OPENAI_MODEL") or "gpt-4o-mini").strip(),
         resend_api_key=(os.environ.get("RESEND_API_KEY") or "").strip() or None,
         resend_from=(os.environ.get("RESEND_FROM") or "").strip() or None,
-        allow_live_submit=_flag("JOBPILOT_ALLOW_LIVE_SUBMIT", True),
+        allow_live_submit=_flag("JOBPILOT_ALLOW_LIVE_SUBMIT", False),
         discover_limit=_int("DISCOVER_LIMIT", 80),
         prepare_limit=_int("PREPARE_LIMIT", 8),
         llm_shortlist=_int("LLM_SHORTLIST", 15),
