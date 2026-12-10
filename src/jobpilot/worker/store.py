@@ -748,6 +748,26 @@ class Store:
             (user_id, application_id),
         )
 
+    def resolve_pending(self, user_id: str, application_id: str, still_pending: set[str]) -> None:
+        """Mark pending questions answered when the new plan no longer asks them."""
+        rows = self.conn.execute(
+            """
+            select id, normalized from pending_questions
+            where user_id = %s and application_id = %s and status = 'pending'
+            """,
+            (user_id, application_id),
+        ).fetchall()
+        finished = [row["id"] for row in rows if row["normalized"] not in still_pending]
+        if not finished:
+            return
+        self.conn.execute(
+            """
+            update pending_questions set status = 'answered'
+            where user_id = %s and id = any(%s)
+            """,
+            (user_id, finished),
+        )
+
     def pending_count(self, user_id: str, application_id: str) -> int:
         row = self.conn.execute(
             """

@@ -125,6 +125,29 @@ def test_greenhouse_uses_profile_history_and_standing_answers() -> None:
                     }
                 ],
             },
+            {
+                "label": "Are you authorized to work in the location(s) you selected in your previous response?",
+                "fields": [
+                    {
+                        "name": "auth2",
+                        "type": "multi_value_single_select",
+                        "values": [{"label": "Yes"}, {"label": "No"}],
+                    }
+                ],
+            },
+            {
+                "label": (
+                    "Will you require Stripe to sponsor you for a work permit now or in the future "
+                    "for the location(s) you selected in in your previous response?"
+                ),
+                "fields": [
+                    {
+                        "name": "sponsor2",
+                        "type": "multi_value_single_select",
+                        "values": [{"label": "Yes"}, {"label": "No"}],
+                    }
+                ],
+            },
         ],
         url="https://boards.greenhouse.io/stripe/jobs/1",
         ats="greenhouse",
@@ -144,6 +167,16 @@ def test_greenhouse_uses_profile_history_and_standing_answers() -> None:
     assert by_label["What is your notice period?"].value == "60"
     assert by_label["Are you authorized to work in the location(s) you selected?"].value == "Yes"
     assert by_label["Will you require sponsorship for a work permit?"].value == "No"
+    assert (
+        by_label["Are you authorized to work in the location(s) you selected in your previous response?"].value
+        == "Yes"
+    )
+    stripe_sponsor = (
+        "Will you require Stripe to sponsor you for a work permit now or in the future "
+        "for the location(s) you selected in in your previous response?"
+    )
+    assert by_label[stripe_sponsor].value == "No"
+    assert stripe_sponsor not in plan.unknown_questions
 
 
 def test_choice_fields_map_onto_options_or_stay_blank() -> None:

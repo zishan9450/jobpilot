@@ -73,7 +73,8 @@ def dispatch(store: Store, settings: WorkerSettings, row: dict) -> None:
         return
     if kind == "replan_application":
         application_id = str(payload.get("application_id") or "")
-        replan_application(store, user_id, application_id, settings)
+        outcome = replan_application(store, user_id, application_id, settings)
+        log_event("queue.replan", application_id=application_id, outcome=outcome)
         return
     if kind == "digest":
         send_digest(store, user_id, settings)

@@ -969,13 +969,20 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
     application = store.get_application(user_id, application_id)
     profile = store.load_profile(user_id)
     if application is None or profile is None:
+        log_event("replan.finished", user_id=user_id, application_id=application_id, outcome="missing", wrote=False)
         return "missing"
     if application["status"] in {"submitted", "submit_unconfirmed"}:
+        log_event(
+            "replan.finished",
+            user_id=user_id,
+            application_id=application_id,
+            outcome=str(application["status"]),
+            wrote=False,
+        )
         return application["status"]
-    if store.pending_count(user_id, application_id) > 0:
-        return "needs_you"
     job = store.get_job(application["job_id"]) if application["job_id"] else None
     if job is None:
+        log_event("replan.finished", user_id=user_id, application_id=application_id, outcome="missing", wrote=False)
         return "missing"
     page = _fetch_html(job.url, settings)
     plan, extra = _form_plan(
@@ -994,21 +1001,34 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
     review = application["review"] if isinstance(application["review"], dict) else {}
     review = {**review, **_review_payload(plan)}
     review.update(extra)
-    review.pop("hold_reason", None)
+    if status == "needs_you":
+        review["hold_reason"] = "unanswered required field"
+    else:
+        review.pop("hold_reason", None)
     store.record_apply(
         user_id,
         application_id,
         status=status,
         ats=plan.ats,
-        notes="",
+        notes=str(review.get("hold_reason") or ""),
         review=review,
         result=review,
         submitted=False,
     )
+    still_pending = {normalize_question(question) for question in plan.unknown_questions}
+    store.resolve_pending(user_id, application_id, still_pending)
     for question in plan.unknown_questions:
         store.queue_question(user_id, job.id, application_id, question, normalize_question(question))
     if status == "prepared":
         _maybe_auto_apply(store, user_id, application_id, settings)
+    log_event(
+        "replan.finished",
+        user_id=user_id,
+        application_id=application_id,
+        outcome=status,
+        wrote=True,
+        unanswered=len(still_pending),
+    )
     return status
 
 
