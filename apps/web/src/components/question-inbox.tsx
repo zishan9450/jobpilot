@@ -63,7 +63,9 @@ export function QuestionInbox({
           minuteKey("replan", applicationId),
         );
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Saved, but the application was not replanned");
+        const detail = err instanceof Error ? err.message : "the queue rejected the job";
+        setError(`Your answer was saved. The application was not replanned yet: ${detail}`);
+        router.refresh();
         return;
       }
     }
@@ -71,7 +73,12 @@ export function QuestionInbox({
   }
 
   if (questions.length === 0) {
-    return <p className="text-sm text-muted-foreground">Nothing waiting. New questions show up when a form asks something your bank does not know.</p>;
+    return (
+      <div className="space-y-2">
+        <p className="text-sm text-muted-foreground">Nothing waiting. New questions show up when a form asks something your bank does not know.</p>
+        {error ? <p className="text-sm text-destructive">{error}</p> : null}
+      </div>
+    );
   }
   return (
     <ul className="space-y-4">
