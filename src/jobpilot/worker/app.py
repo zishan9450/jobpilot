@@ -303,7 +303,8 @@ def write_standing(body: StandingBody, authorization: str | None = Header(defaul
             raise HTTPException(status_code=503, detail="APP_ENCRYPTION_KEY is not set")
         ciphertext = encrypt_secret(sensitive_json(sensitive), settings.encryption_key)
     with connect(settings.database_url) as conn:
-        Store(conn).save_standing(
+        store = Store(conn)
+        store.save_standing(
             user_id,
             links=standing.links,
             notice_period=standing.notice_period,
@@ -315,6 +316,7 @@ def write_standing(body: StandingBody, authorization: str | None = Header(defaul
             current_title=standing.current_title,
             work_from_office_ok=standing.work_from_office_ok,
         )
+        store.enqueue_evaluations(user_id)
     log_event("standing.saved", user_id=user_id)
     return {"saved": True}
 

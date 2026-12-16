@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { enqueueWork } from "@/lib/enqueue";
+import { enqueueEvaluations, enqueueWork } from "@/lib/enqueue";
 import { createClient } from "@/lib/supabase/client";
 import { minuteKey } from "@/lib/utils";
 import { openAiKeySchema, preferencesSchema, splitList } from "@/lib/validation";
@@ -30,6 +30,8 @@ export function SettingsForm({
     auto_apply: boolean;
     auto_submit: boolean;
     auto_submit_min_score: number;
+    auto_submit_strong_only: boolean;
+    auto_submit_allow_llm_answers: boolean;
     company_cooldown_days: number;
     ats_allowlist: Array<"greenhouse" | "ashby" | "lever">;
     pause_all: boolean;
@@ -47,6 +49,8 @@ export function SettingsForm({
   const [autoApply, setAutoApply] = useState(preferences.auto_apply);
   const [autoSubmit, setAutoSubmit] = useState(preferences.auto_submit);
   const [submitScore, setSubmitScore] = useState(preferences.auto_submit_min_score);
+  const [strongOnly, setStrongOnly] = useState(preferences.auto_submit_strong_only);
+  const [allowLlm, setAllowLlm] = useState(preferences.auto_submit_allow_llm_answers);
   const [prepareScore, setPrepareScore] = useState(preferences.prepare_min_score);
   const [cooldown, setCooldown] = useState(preferences.company_cooldown_days);
   const [pauseAll, setPauseAll] = useState(preferences.pause_all);
@@ -74,6 +78,8 @@ export function SettingsForm({
       auto_apply: autoApply,
       auto_submit: autoSubmit,
       auto_submit_min_score: submitScore,
+      auto_submit_strong_only: strongOnly,
+      auto_submit_allow_llm_answers: allowLlm,
       company_cooldown_days: cooldown,
       ats_allowlist: allowlist,
       pause_all: pauseAll,
@@ -95,6 +101,8 @@ export function SettingsForm({
         auto_apply: parsed.data.auto_apply,
         auto_submit: parsed.data.auto_submit,
         auto_submit_min_score: parsed.data.auto_submit_min_score,
+        auto_submit_strong_only: parsed.data.auto_submit_strong_only,
+        auto_submit_allow_llm_answers: parsed.data.auto_submit_allow_llm_answers,
         company_cooldown_days: parsed.data.company_cooldown_days,
         ats_allowlist: parsed.data.ats_allowlist,
         pause_all: parsed.data.pause_all,
@@ -108,7 +116,10 @@ export function SettingsForm({
     if (prefs.error || profile.error) setError(prefs.error?.message ?? profile.error?.message ?? "Save failed");
     else {
       try {
-        await enqueueWork("refresh", { rescore: true }, minuteKey("rescore", userId));
+        await Promise.all([
+          enqueueWork("refresh", { rescore: true }, minuteKey("rescore", userId)),
+          enqueueEvaluations(),
+        ]);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Saved, but rescore was not queued");
         return;
@@ -210,6 +221,14 @@ export function SettingsForm({
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={autoSubmit} onChange={(event) => setAutoSubmit(event.target.checked)} />
           Auto-submit when every gate passes
+        </label>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={strongOnly} onChange={(event) => setStrongOnly(event.target.checked)} />
+          Auto-submit only strong matches
+        </label>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={allowLlm} onChange={(event) => setAllowLlm(event.target.checked)} />
+          Allow LLM answers on auto-submit
         </label>
         <Label>Auto-submit minimum score</Label>
         <Input type="number" min={0} max={1} step={0.01} value={submitScore} onChange={(event) => setSubmitScore(Number(event.target.value))} />

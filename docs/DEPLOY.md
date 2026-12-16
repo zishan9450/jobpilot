@@ -166,7 +166,19 @@ The worker image installs Playwright and Chromium so a dry run can read Greenhou
 
 ### After the pipeline-quality migration
 
-Apply `supabase db push` so `20251209143000_auto_submit.sql`, `20251209160000_grants_and_prepare_floor.sql`, and `20251216180000_review_safety.sql` are included. The grants migration gives `authenticated` access to the tables created after the original grant, sets the prepare floor to 0.50, and adds standing answers, the auto-submit columns, `submit_unconfirmed`, and the audit table. The safety migration scopes queue keys per user, keeps the submit gate, and lets account deletion remove `submit_audit` while that audit stays immutable for the life of the account. Set `APP_ENCRYPTION_KEY` on the worker before anyone saves CTC, work authorisation, or demographics. Leave `JOBPILOT_ALLOW_LIVE_SUBMIT` at `0` until you want real submits, then set it to `1` and turn on auto-submit or use Approve + SUBMIT. Redeploy the worker and the web app.
+Apply `supabase db push` so `20251209143000_auto_submit.sql`, `20251209160000_grants_and_prepare_floor.sql`, `20251216180000_review_safety.sql`, and `20261216190000_auto_apply_ready.sql` are included. Apply the migration before deploying the web app that reads `byo_tokens_in`. The grants migration gives `authenticated` access to the tables created after the original grant, sets the prepare floor to 0.50, and adds standing answers, the auto-submit columns, `submit_unconfirmed`, and the audit table. The safety migration scopes queue keys per user, keeps the submit gate, and lets account deletion remove `submit_audit` while that audit stays immutable for the life of the account. `20261216190000_auto_apply_ready.sql` adds `auto_submit_strong_only` and `auto_submit_allow_llm_answers`, changes the default `auto_submit_min_score` for new rows to 0.65 without rewriting existing rows, adds the bring-your-own usage columns, and lets the browser enqueue evaluation and submit-all jobs.
+
+## Go-live checklist
+
+Do these in order. Until the last step, nothing is sent to an employer.
+
+1. Apply `supabase/migrations/20261216190000_auto_apply_ready.sql` with `supabase db push`. Do not edit existing preference rows. New rows pick up 0.65. Existing rows keep their score.
+2. Redeploy the worker and the web app so they include this change. Leave `JOBPILOT_ALLOW_LIVE_SUBMIT` unset or `0`.
+3. Run `python scripts/mock_ats_submit.py` against the local mock form. It must print `submitted=True` and a confirmation. Do not point it at a real employer.
+4. On the worker only, set `JOBPILOT_ALLOW_LIVE_SUBMIT=1` and restart that service. Do not set it on the web app.
+5. Optional: set `MONTHLY_TOKEN_CAP` on the worker. Unset keeps each user's `quota_limits.monthly_token_cap` (default 200000). A user's own OpenAI key, saved in Settings, is encrypted and does not spend that cap.
+6. In Settings, turn on auto-submit, set the minimum score, and choose whether only strong matches and LLM answers are allowed. Or leave auto-submit off and use **Submit all eligible** or Approve + SUBMIT. **Submit all eligible** still requires the worker flag, the score, the label, the allowlist, the daily cap, and the cooldown.
+7. Confirm a captcha, a login wall, an unsupported ATS, or a form with no name, email, and resume stays on `needs_you` and is not sent.
 
 ### 4. Email
 

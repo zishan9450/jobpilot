@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 from jobpilot.answers.bank import AnswerEntry
 from jobpilot.apply.detect import detect_challenge
+from jobpilot.apply.forms import resolve_form_url
 from jobpilot.apply.runner import (
     ApplyExecution,
     ApplyPlan,
@@ -92,6 +93,7 @@ def run_browser(
     confirm: str | None,
     headed: bool = False,
     interactive: bool | None = None,
+    guard: bool = True,
 ) -> tuple[ApplyPlan, ApplyExecution]:
     try:
         from playwright.sync_api import sync_playwright
@@ -128,8 +130,16 @@ def run_browser(
             if html_path is not None:
                 page.goto(html_path.resolve().as_uri())
             else:
-                install_public_route(page)
+                if guard:
+                    install_public_route(page)
                 page.goto(url, wait_until="domcontentloaded")
+                embedded = resolve_form_url(url, page.content(), "")
+                if embedded.rstrip("/") != url.rstrip("/"):
+                    page.goto(embedded, wait_until="domcontentloaded")
+                try:
+                    page.wait_for_selector("input, textarea, select", timeout=12000)
+                except Exception:
+                    pass
             challenge = detect_challenge(page.content())
             if challenge and not use_headed and interactive:
                 context.close()

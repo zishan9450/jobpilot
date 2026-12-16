@@ -25,6 +25,9 @@ class SubmitContext:
     allowlist: tuple[str, ...]
     job_open: bool
     already_submitted: bool
+    strong_only: bool = False
+    form_gap: str = ""
+    llm_block: str = ""
 
 
 def decide(ctx: SubmitContext) -> tuple[bool, str]:
@@ -41,17 +44,24 @@ def decide(ctx: SubmitContext) -> tuple[bool, str]:
         return False, f"{ctx.challenge} detected"
     if ctx.prompt_injection:
         return False, "the page included instructions aimed at a model"
+    if ctx.form_gap:
+        return False, ctx.form_gap
     if not ctx.validation_ok:
         return False, "the tailored resume or cover note failed fact validation"
     if ctx.unanswered:
         return False, "a required field has no saved answer"
+    if ctx.llm_block:
+        return False, ctx.llm_block
     if not ctx.job_open:
         return False, "the job is no longer open"
-    if ctx.source != "auto":
+    if ctx.source not in {"auto", "bulk"}:
         if ctx.ats not in {"greenhouse", "ashby", "lever"}:
             return False, "this ATS stays manual"
         return True, ""
-    if ctx.label not in {"strong", "partial"}:
+    if ctx.strong_only:
+        if ctx.label != "strong":
+            return False, f"verdict {ctx.label or 'unknown'} is not strong"
+    elif ctx.label not in {"strong", "partial"}:
         return False, f"verdict {ctx.label or 'unknown'} is not strong or partial"
     if ctx.score + 1e-9 < ctx.min_score:
         return False, f"score {ctx.score:.2f} is below {ctx.min_score:.2f}"
