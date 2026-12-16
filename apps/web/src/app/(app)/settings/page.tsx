@@ -9,7 +9,7 @@ export default async function SettingsPage() {
   const { data: preferences } = await supabase
     .from("preferences")
     .select(
-      "titles, locations, remote, salary_floor, salary_currency, seniority, dealbreakers, exclude_companies, daily_application_cap, auto_apply, auto_submit, auto_submit_min_score, auto_submit_strong_only, auto_submit_allow_llm_answers, company_cooldown_days, ats_allowlist, pause_all, min_score, prepare_min_score",
+      "titles, locations, remote, salary_floor, salary_currency, seniority, dealbreakers, exclude_companies, daily_application_cap, auto_apply, auto_submit, auto_submit_min_score, auto_submit_strong_only, auto_submit_min_label, auto_submit_allow_llm_answers, timezone, company_cooldown_days, ats_allowlist, pause_all, min_score, prepare_min_score",
     )
     .single();
   let hint: string | null = null;
@@ -51,7 +51,12 @@ export default async function SettingsPage() {
             auto_submit: preferences?.auto_submit ?? false,
             auto_submit_min_score: Number(preferences?.auto_submit_min_score ?? 0.65),
             auto_submit_strong_only: preferences?.auto_submit_strong_only ?? false,
+            auto_submit_min_label:
+              preferences?.auto_submit_min_label === "strong" || preferences?.auto_submit_strong_only
+                ? "strong"
+                : "partial",
             auto_submit_allow_llm_answers: preferences?.auto_submit_allow_llm_answers ?? true,
+            timezone: preferences?.timezone ?? "Asia/Kolkata",
             company_cooldown_days: preferences?.company_cooldown_days ?? 30,
             ats_allowlist: (preferences?.ats_allowlist ?? ["greenhouse", "ashby", "lever"]) as Array<
               "greenhouse" | "ashby" | "lever"

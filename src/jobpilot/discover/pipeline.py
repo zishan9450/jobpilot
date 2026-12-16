@@ -98,6 +98,7 @@ def discover(
     client: HttpClient | None = None,
     profile: Profile | None = None,
     rank: Callable[[JobPosting], float] | None = None,
+    keep: Callable[[JobPosting], bool] | None = None,
 ) -> DiscoverStats:
     own_client = client is None
     http = client or HttpxClient(settings.user_agent)
@@ -117,6 +118,8 @@ def discover(
                     postings = parse_ashby(payload, company)
                 else:
                     raise ValueError(f"unknown ats {company.ats}")
+                if keep is not None:
+                    postings = [posting for posting in postings if keep(posting)]
                 chosen = _prefer(postings, limit, profile, rank)
                 result.fetched, result.inserted, result.updated, result.duplicates = _store(db, chosen, 0)
             except Exception as exc:  # one board should not sink the run
@@ -136,6 +139,8 @@ def discover(
                     postings = parse_json_feed(http.get_json(feed.url), feed)
                 else:
                     raise ValueError(f"unknown feed type {feed.kind}")
+                if keep is not None:
+                    postings = [posting for posting in postings if keep(posting)]
                 chosen = _prefer(postings, limit, profile, rank)
                 result.fetched, result.inserted, result.updated, result.duplicates = _store(db, chosen, 0)
             except Exception as exc:

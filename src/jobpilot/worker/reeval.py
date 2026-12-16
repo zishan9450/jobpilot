@@ -1,0 +1,102 @@
+"""Retry prepared, needs-you, and approved applications that have gone stale."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+MAX_EVAL_ATTEMPTS = 3
+EVAL_STALE = timedelta(hours=4)
+_BACKOFF = (timedelta(0), timedelta(hours=2), timedelta(hours=6))
+RETRY_STATUSES = ("prepared", "needs_you", "approved")
+
+
+@dataclass(frozen=True)
+class EvalPlan:
+    user_id: str
+    application_id: str
+    key: str
+    run_after: datetime
+    attempt: int
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def evaluation_backoff(attempts_done: int) -> timedelta:
+    index = min(max(int(attempts_done), 0), len(_BACKOFF) - 1)
+    return _BACKOFF[index]
+
+
+def evaluation_key(application_id: str, attempt_number: int) -> str:
+    return f"reeval:{application_id}:{attempt_number}"
+
+
+def evaluation_due(
+    *,
+    attempts: int,
+    last_evaluated: datetime | None,
+    updated_at: datetime | None,
+    now: datetime,
+    in_flight: bool,
+    stale: timedelta = EVAL_STALE,
+) -> bool:
+    if in_flight or attempts >= MAX_EVAL_ATTEMPTS:
+        return False
+    anchor = _aware(last_evaluated) or _aware(updated_at)
+    if anchor is None:
+        return True
+    current = _aware(now) or now
+    return current - anchor >= stale
+
+
+def plan_reevaluations(rows: list[dict[str, Any]], now: datetime) -> list[EvalPlan]:
+    """One next attempt per application. The key includes the attempt, so a rerun is a no-op."""
+    current = _aware(now) or now.replace(tzinfo=timezone.utc)
+    plans: list[EvalPlan] = []
+    for row in rows:
+        status = str(row.get("status") or "")
+        if status not in RETRY_STATUSES:
+            continue
+        attempts = int(row.get("attempts") or 0)
+        if not evaluation_due(
+            attempts=attempts,
+            last_evaluated=row.get("last_evaluated"),
+            updated_at=row.get("updated_at"),
+            now=current,
+            in_flight=bool(row.get("in_flight")),
+        ):
+            continue
+        attempt = attempts + 1
+        application_id = str(row["id"])
+        plans.append(
+            EvalPlan(
+                user_id=str(row["user_id"]),
+                application_id=application_id,
+                key=evaluation_key(application_id, attempt),
+                run_after=current + evaluation_backoff(attempts),
+                attempt=attempt,
+            )
+        )
+    return plans
+
+
+def schedule_reevaluations(store: Any, now: datetime | None = None) -> int:
+    moment = now or datetime.now(timezone.utc)
+    queued = 0
+    for plan in plan_reevaluations(store.applications_for_reeval(), moment):
+        store.enqueue(
+            "evaluate_application",
+            plan.user_id,
+            {"application_id": plan.application_id},
+            plan.key,
+            run_after=plan.run_after,
+        )
+        queued += 1
+    return queued

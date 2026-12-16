@@ -25,7 +25,7 @@ Set these in the host, never in git. Root `.env` is for the worker and the CLI. 
 | `JOBPILOT_ALLOW_LIVE_SUBMIT` | worker | no | Master switch. Default `0` keeps every apply a dry run. Set `1` only when auto-submit or Approve + SUBMIT should press the final button. |
 | `APP_ENCRYPTION_KEY` | worker | required for standing answers and BYO keys | Fernet key. Standing CTC, work authorisation, and demographics are encrypted with this same key. Do not generate it in the repo. |
 | `DISCOVER_LIMIT` | worker | no | Max postings stored per source per run. Default `80` |
-| `PREPARE_LIMIT` | worker | no | Max packets prepared per user per refresh. Default `8` |
+| `PREPARE_LIMIT` | worker | no | Max packets prepared per user per refresh. Default `24`. The daily prepare budget is `max(PREPARE_LIMIT, daily_cap + 8)` |
 | `DISCOVER_DELAY_SECONDS` | worker | no | Pause between boards. Default `0.5` |
 | `GOOGLE_CLIENT_ID` | Supabase | no | Google OAuth. Enable the provider in the Supabase dashboard (hosted) or `supabase/config.toml` (local) |
 | `GOOGLE_CLIENT_SECRET` | Supabase | no | Google OAuth secret |
@@ -166,7 +166,7 @@ The worker image installs Playwright and Chromium so a dry run can read Greenhou
 
 ### After the pipeline-quality migration
 
-Apply `supabase db push` so `20251209143000_auto_submit.sql`, `20251209160000_grants_and_prepare_floor.sql`, `20251216180000_review_safety.sql`, and `20261216190000_auto_apply_ready.sql` are included. Apply the migration before deploying the web app that reads `byo_tokens_in`. The grants migration gives `authenticated` access to the tables created after the original grant, sets the prepare floor to 0.50, and adds standing answers, the auto-submit columns, `submit_unconfirmed`, and the audit table. The safety migration scopes queue keys per user, keeps the submit gate, and lets account deletion remove `submit_audit` while that audit stays immutable for the life of the account. `20261216190000_auto_apply_ready.sql` adds `auto_submit_strong_only` and `auto_submit_allow_llm_answers`, changes the default `auto_submit_min_score` for new rows to 0.65 without rewriting existing rows, adds the bring-your-own usage columns, and lets the browser enqueue evaluation and submit-all jobs.
+Apply `supabase db push` so `20251209143000_auto_submit.sql`, `20251209160000_grants_and_prepare_floor.sql`, `20251216180000_review_safety.sql`, `20261216190000_auto_apply_ready.sql`, and `20261216203000_pipeline_scale.sql` are included. Apply the migration before deploying the web app that reads `byo_tokens_in` or `auto_submit_min_label`. The grants migration gives `authenticated` access to the tables created after the original grant, sets the prepare floor to 0.50, and adds standing answers, the auto-submit columns, `submit_unconfirmed`, and the audit table. The safety migration scopes queue keys per user, keeps the submit gate, and lets account deletion remove `submit_audit` while that audit stays immutable for the life of the account. `20261216190000_auto_apply_ready.sql` adds `auto_submit_strong_only` and `auto_submit_allow_llm_answers`, changes the default `auto_submit_min_score` for new rows to 0.65 without rewriting existing rows, adds the bring-your-own usage columns, and lets the browser enqueue evaluation and submit-all jobs. `20261216203000_pipeline_scale.sql` adds `auto_submit_min_label`, `timezone`, board fetch metadata, `apply_url_key`, and the `daily_pipeline_stats` view. It does not change stored scores.
 
 ## Go-live checklist
 

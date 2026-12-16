@@ -6,6 +6,7 @@ import hashlib
 import html
 import re
 from html.parser import HTMLParser
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 TOKEN_RE = re.compile(r"[a-z0-9+#]+")
 WHITESPACE_RE = re.compile(r"[ \t]+")
@@ -63,12 +64,85 @@ def overlap(left: str, right: str) -> float:
     return len(a & b) / len(a)
 
 
+_COMPANY_SUFFIX = re.compile(
+    r"\b(incorporated|inc|llc|ltd|limited|pvt|private|corp|corporation|plc|gmbh|company)\b"
+)
+_LOCATION_NOISE = re.compile(
+    r"\b(india|usa|us|uk|united states|united kingdom|singapore|uae|apac|remote|hybrid|onsite|on site)\b"
+)
+_TRACKING_PARAMS = {
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_content",
+    "utm_term",
+    "gh_src",
+    "lever-source",
+    "lever_source",
+}
+
+
+def _basic_identity(value: str) -> str:
+    text = value.casefold().replace("&", " and ")
+    text = re.sub(r"[^a-z0-9\s]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def normalize_company(name: str) -> str:
+    basic = _basic_identity(name)
+    stripped = re.sub(r"\s+", " ", _COMPANY_SUFFIX.sub(" ", basic)).strip()
+    return stripped or basic
+
+
+def normalize_title(title: str) -> str:
+    return _basic_identity(title)
+
+
+def normalize_location(location: str) -> str:
+    from jobpilot.score.places import canonicalize_places
+
+    text = _basic_identity(canonicalize_places(location))
+    text = re.sub(r"\s+", " ", _LOCATION_NOISE.sub(" ", text)).strip()
+    return text
+
+
 def content_hash(company: str, title: str, location: str) -> str:
     raw = "|".join(
-        part.casefold().strip()
-        for part in (company, title, location)
+        (
+            normalize_company(company),
+            normalize_title(title),
+            normalize_location(location),
+        )
     )
     return hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
+def canonical_apply_url(url: str) -> str:
+    """Same posting, ignoring tracking params, www, and an /application suffix."""
+    text = url.strip()
+    if not text or "://" not in text:
+        return ""
+    parsed = urlsplit(text)
+    host = parsed.netloc.casefold()
+    if host.startswith("www."):
+        host = host[4:]
+    if host.startswith("job-boards."):
+        host = "boards." + host[len("job-boards.") :]
+    path = parsed.path.rstrip("/")
+    for suffix in ("/application", "/apply"):
+        if path.endswith(suffix):
+            path = path[: -len(suffix)]
+    if not path:
+        path = "/"
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=False)
+        if key.casefold() not in _TRACKING_PARAMS
+    ]
+    query.sort()
+    scheme = "https" if parsed.scheme.casefold() in {"http", "https"} else parsed.scheme.casefold()
+    encoded = "&".join(f"{key}={value}" for key, value in query)
+    return urlunsplit((scheme, host, path, encoded, ""))
 
 
 def normalize_question(question: str) -> str:

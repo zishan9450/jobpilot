@@ -95,6 +95,27 @@ def test_partial_at_the_threshold_can_submit() -> None:
     assert decide(_ctx(label="partial", score=0.69))[0] is False
 
 
+def test_min_label_strong_blocks_a_partial_match() -> None:
+    blocked, reason = decide(_ctx(label="partial", score=0.9, min_label="strong", strong_only=False))
+    assert blocked is False
+    assert "not strong" in reason
+    allowed, _why = decide(_ctx(label="partial", score=0.9, min_label="partial", strong_only=False))
+    assert allowed is True
+
+
+def test_strong_only_still_requires_a_strong_label() -> None:
+    blocked, reason = decide(_ctx(label="partial", score=0.9, strong_only=True, min_label="partial"))
+    assert blocked is False
+    assert "not strong" in reason
+
+
+def test_one_application_per_company_per_day() -> None:
+    blocked, reason = decide(_ctx(company_today=True))
+    assert blocked is False
+    assert "already has an application today" in reason
+    assert decide(_ctx(source="manual", company_today=True))[0] is True
+
+
 def test_manual_submit_skips_the_score_gate() -> None:
     allowed, reason = decide(_ctx(source="manual", label="weak", score=0.1, policy_on=False))
     assert allowed is True

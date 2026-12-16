@@ -97,8 +97,8 @@ Global tables (readable by every signed-in user, writable only by the worker):
 
 | Table | Purpose |
 | --- | --- |
-| `job_sources` | Boards and feeds to crawl |
-| `jobs` | Deduped postings. Primary key is `source:board:external_id`. `content_hash` collapses the same company, title, and location from two sources. `embedding vector(256)` stores the local feature hash for shortlisting |
+| `job_sources` | Boards and feeds to crawl. `last_fetched_at`, `http_etag`, and `http_modified` support conditional fetches |
+| `jobs` | Deduped postings. Primary key is `source:board:external_id`. `content_hash` collapses the same normalized company, title, and location from two sources. `apply_url_key` collapses the same apply URL. `embedding vector(256)` stores the local feature hash for shortlisting |
 | `scheduler_state` | Last time the daily sweep ran |
 
 Per-user tables (RLS: `user_id = auth.uid()`):
@@ -151,14 +151,19 @@ schedule (hourly tick) or user clicks "Find jobs"
         |
         v
 discover (global, shared)
-  Greenhouse / Lever / Ashby / feeds
-  upsert jobs, write feature-hash embedding
+  one UTC-hour shard of Greenhouse / Lever / Ashby boards
+  (each board is fetched once a day), plus feeds every hour
+  conditional GET when an ETag or Last-Modified is stored
+  keep India, remote, APAC, anywhere, and the user's cities,
+  and titles in the user's list or the data / analytics / backend family
+  upsert jobs, drop a duplicate company+title+location or apply URL
         |
         v
-score (per user)
+score (per onboarded user, once per hour, unscored jobs only)
   local prefilter on every unscored posting (skills, title,
     location, dealbreakers, excluded companies, salary floor)
   LLM only if the prefilter did not reject and the user is under quota
+  a bring-your-own key does not spend the platform cap
   upsert user_job_matches
         |
         v
@@ -188,7 +193,9 @@ Kinds a user may enqueue: `refresh`, `extract_resume`, `prepare_application`, `a
 
 Idempotency keys are unique per user among queued and running jobs. A double click returns that user's row and never another user's. A finished key can be used again, so the person can repeat an action. The web app also prefixes the key with the user id. Failed jobs retry with backoff (about 30s, then 2 minutes) and stop after three attempts. A job that dies on its last attempt is marked failed when the lock goes stale, instead of staying `running`. Handlers upsert, so a retry does not duplicate a match or an application.
 
-Auto-apply is off by default. When it is on, the worker may enqueue a live submit for a prepared, valid, supported application, up to `daily_application_cap` (1–25, default 5). The cap counts submissions and submit attempts for the current UTC day. The default approve button in the UI is a dry-run: the person sees the filled plan and nothing is sent. Live submit is a second action on that page, or the auto-apply path. Both still stop on a login wall or captcha.
+Auto-apply is off by default. When it is on, the worker may enqueue a live submit for a prepared, valid, supported application, up to `daily_application_cap` (1–25, default 5; 20 is the go-live value). The cap counts submit jobs whose `run_after` falls on the current day in `preferences.timezone` (default `Asia/Kolkata`). `auto_submit_min_label` is `strong` or `partial` (default `partial`). `auto_submit_strong_only` still forces a strong label when it is true. Auto-submits are paced: at most `ceil(daily_cap / 12)` in one hour from 09:00 to 21:00 in that timezone, with jitter, using `work_queue.run_after`. A second application to the same company on the same day is held, and the company cooldown still applies. The default approve button in the UI is a dry-run: the person sees the filled plan and nothing is sent. Live submit is a second action on that page, or the auto-apply path. Both still stop on a login wall or captcha.
+
+After each hourly discover, the worker enqueues `reevaluate`. That schedules `evaluate_application` for `prepared`, `needs_you`, and `approved` applications that have not been evaluated in the last 4 hours, at most 3 times, with backoff of 0, 2, and 6 hours. The idempotency key is `reeval:{application id}:{attempt}`. A queued or running evaluation is left alone.
 
 `JOBPILOT_ALLOW_LIVE_SUBMIT` defaults to off. Set it to `1` before an explicit approve-and-submit, **Submit all eligible**, or auto-submit may press the final button. Leaving it unset forces every apply into a dry run.
 
@@ -212,7 +219,29 @@ Without an API key, extraction leaves skills that literally occur in the text an
 
 ## Scaling
 
-Phase 1 is a single worker process and a single Postgres. That is enough for a private beta: discovery is global and runs once per hour, scoring runs the cheap prefilter across the user's unscored postings and then a small LLM shortlist, and apply is capped per user per day. `shortlist_jobs` can narrow that set with pgvector, and it is not on the scoring path: the prefilter is meant to see every unscored posting.
+Phase 1 is a single worker process and a single Postgres. That is enough for one user at 20 applications a day: discovery is global and runs once per hour, but only the boards whose shard matches that UTC hour, so each board is fetched once a day. Scoring runs once per onboarded user per hour, on unscored postings only, then a small LLM shortlist. Apply is capped per user per day and paced across waking hours. `shortlist_jobs` can narrow that set with pgvector, and it is not on the scoring path: the prefilter is meant to see every unscored posting.
+
+The board list lives in `src/jobpilot/data/boards.json` (Greenhouse, Lever, and Ashby tokens, each with `enabled`). The worker inserts missing rows into `job_sources` and does not turn a disabled row back on. `scripts/validate_boards.py` GETs each public listing and drops tokens that return 404 or 410.
+
+### `daily_pipeline_stats`
+
+`public.daily_pipeline_stats` is a `security_invoker` view. `authenticated` and `anon` cannot select it. `service_role` can. A nightly digest should read it with the service connection. One row is one UTC day for one user. A day that only discovered jobs, with no scoring or applications, has a single row whose `user_id` is null.
+
+| Column | Meaning |
+| --- | --- |
+| `day` | UTC date |
+| `user_id` | Tenant. Null only on a discovery-only day |
+| `discovered` | Jobs first inserted that day. The same global count is repeated on every user row for that day |
+| `scored` | `user_job_matches` rows scored that day |
+| `matched_strong` | Those rows with label `strong` |
+| `matched_partial` | Those rows with label `partial` |
+| `matched_reject` | Those rows with label `reject` or `filtered` |
+| `matched_other` | Any other label |
+| `matched_by_label` | JSON object `{strong, partial, reject, other}` with the same counts |
+| `prepared` | Pipeline applications created that day |
+| `submitted` | Applications in `submitted` or `submit_unconfirmed`, dated by `submitted_at` or else `updated_at` |
+| `held` | `needs_you` applications touched that day |
+| `held_by_reason` | JSON object mapping the hold reason (or notes, or `unspecified`) to that count |
 
 When that saturates:
 
@@ -230,7 +259,7 @@ The web tier is stateless and scales on Vercel. Sessions are cookies. There is n
 - LLM calls happen for scoring survivors and for one tailor draft per prepared application, plus resume extraction once per upload.
 - Each call records an estimated token count (`characters / 4`) against `usage_monthly`. Platform-key users stop receiving model calls at `quota_limits.monthly_token_cap` (default 200_000). `MONTHLY_TOKEN_CAP`, when set on the worker, overrides that row. A bring-your-own OpenAI key is stored as `user_secrets` ciphertext and is checked before the platform key. Its usage is written to `byo_tokens_in` and `byo_llm_calls` and does not increment `tokens_in` or the platform cap. When the platform cap is exhausted and no user key is stored, scoring and drafts fall back to the deterministic path and required free-text questions stay in `needs_you`.
 - Discovery stores a bounded number of postings per source (`DISCOVER_LIMIT`, default 80).
-- Prepare builds at most `PREPARE_LIMIT` packets per user per refresh (default 8).
+- Prepare builds at most `PREPARE_LIMIT` packets per user per refresh (default 24), ordered by score and recency, and stops once that user has `max(PREPARE_LIMIT, daily_cap + 8)` pipeline applications created that day. A cap of 20 therefore gets 24 packets on the first refresh and up to 4 more later the same day.
 - Daily application cap is per user.
 - The hourly enqueue cap blocks a runaway client.
 

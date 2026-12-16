@@ -252,7 +252,10 @@ def cmd_apply(args: argparse.Namespace) -> int:
             job = found
         elif args.fixture:
             job = _fixture_job(args)
-            db.upsert_job(job)
+            if db.upsert_job(job) == "duplicate":
+                stored = db.find_duplicate(job)
+                if stored is not None:
+                    job = stored
         else:
             print("Pass --fixture or --job-id.")
             return 2

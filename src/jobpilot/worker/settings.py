@@ -80,7 +80,7 @@ def load_worker_settings() -> WorkerSettings:
         resend_from=(os.environ.get("RESEND_FROM") or "").strip() or None,
         allow_live_submit=_flag("JOBPILOT_ALLOW_LIVE_SUBMIT", False),
         discover_limit=_int("DISCOVER_LIMIT", 80),
-        prepare_limit=_int("PREPARE_LIMIT", 8),
+        prepare_limit=_int("PREPARE_LIMIT", 24),
         llm_shortlist=_int("LLM_SHORTLIST", 15),
         discover_delay=float(os.environ.get("DISCOVER_DELAY_SECONDS") or 0.5),
         prefilter_threshold=float(os.environ.get("PREFILTER_THRESHOLD") or 0.18),

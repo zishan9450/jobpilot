@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import random
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -28,15 +31,19 @@ from jobpilot.apply.forms import (
 )
 from jobpilot.apply.mapping import FieldPlan, field_needs_answer, is_option_only
 from jobpilot.apply.open_ended import fill_open_ended, llm_submit_block
+from jobpilot.apply.pacing import next_submit_at
 from jobpilot.apply.policy import SubmitContext, decide
 from jobpilot.apply.runner import SUBMIT_PHRASE, MemoryFiller, apply_html, execute_plan
 from jobpilot.apply.standing import StandingAnswers, parse_sensitive
 from jobpilot.config import CompanySource, FeedSource, ProviderSettings
-from jobpilot.discover.ashby import ashby_url, parse_ashby
-from jobpilot.discover.greenhouse import greenhouse_url, parse_greenhouse
-from jobpilot.discover.http import HttpxClient
-from jobpilot.discover.lever import lever_url, parse_lever
+from jobpilot.discover.ashby import parse_ashby
+from jobpilot.discover.boards import host_of, source_url
+from jobpilot.discover.greenhouse import parse_greenhouse
+from jobpilot.discover.http import FetchResult, HttpxClient
+from jobpilot.discover.ingest import posting_kept, role_keywords
+from jobpilot.discover.lever import parse_lever
 from jobpilot.discover.pipeline import catalog_rank, discover
+from jobpilot.discover.shard import SHARDS_PER_DAY, board_shard
 from jobpilot.models import JobPosting
 from jobpilot.profile import Profile
 from jobpilot.score.fit import title_fits
@@ -47,6 +54,7 @@ from jobpilot.score.rank import score_job
 from jobpilot.tailor.pdf import uploadable_resume
 from jobpilot.tailor.pipeline import tailor_job
 from jobpilot.textutil import normalize_question, safe_id
+from jobpilot.worker.budget import prepare_run_limit
 from jobpilot.worker.crypto import EncryptionError, decrypt_secret
 from jobpilot.worker.extract import extract_facts, text_from_pdf
 from jobpilot.worker.log import log_event
@@ -121,24 +129,38 @@ def charge(store: Store, user_id: str, provider: Metered | None, source: str) ->
     store.add_usage(user_id, tokens, provider.calls, byo=source == "user")
 
 
+HOST_CONCURRENCY = 4
+BOARD_TIMEOUT = 20.0
+
+
 def _fetch_board(
-    company: CompanySource, limit: int, user_agent: str
-) -> tuple[CompanySource, list[JobPosting], str | None]:
-    http = HttpxClient(user_agent)
+    company: CompanySource,
+    limit: int,
+    user_agent: str,
+    *,
+    keep,
+    etag: str | None,
+    modified: str | None,
+) -> tuple[CompanySource, list[JobPosting], str | None, FetchResult | None]:
+    http = HttpxClient(user_agent, timeout=BOARD_TIMEOUT)
     try:
+        fetched = http.fetch(source_url(company.ats, company.board), etag=etag, modified=modified)
+        if fetched.not_modified or fetched.missing:
+            return company, [], None, fetched
         if company.ats == "greenhouse":
-            postings = parse_greenhouse(http.get_json(greenhouse_url(company.board)), company)
+            postings = parse_greenhouse(fetched.payload, company)
         elif company.ats == "lever":
-            postings = parse_lever(http.get_json(lever_url(company.board)), company)
+            postings = parse_lever(fetched.payload, company)
         elif company.ats == "ashby":
-            postings = parse_ashby(http.get_json(ashby_url(company.board)), company)
+            postings = parse_ashby(fetched.payload, company)
         else:
             raise ValueError(f"unknown ats {company.ats}")
         from jobpilot.discover.pipeline import _prefer
 
-        return company, _prefer(postings, limit, None, catalog_rank), None
+        kept = [posting for posting in postings if keep(posting)]
+        return company, _prefer(kept, limit, None, catalog_rank), None, fetched
     except Exception as exc:
-        return company, [], f"{type(exc).__name__}: {exc}"
+        return company, [], f"{type(exc).__name__}: {exc}", None
     finally:
         http.close()
 
@@ -150,6 +172,8 @@ def run_discover(
     *,
     queue_id: str | None = None,
 ) -> dict[str, int]:
+    if client is None:
+        store.ensure_board_sources()
     companies: list[CompanySource] = []
     feeds: list[FeedSource] = []
     for source in store.list_sources():
@@ -166,6 +190,13 @@ def run_discover(
                     options=options,
                 )
             )
+    titles, places = store.ingest_hints()
+    keywords = role_keywords(titles)
+    extra_places = tuple(places)
+
+    def keep(posting: JobPosting) -> bool:
+        return posting_kept(posting, keywords, extra_places=extra_places)
+
     if client is not None:
         view = SimpleNamespace(
             companies=tuple(companies),
@@ -173,32 +204,73 @@ def run_discover(
             discover_delay=settings.discover_delay,
             user_agent=settings.user_agent,
         )
-        stats = discover(view, _Catalog(store), limit=settings.discover_limit, client=client, rank=catalog_rank)
+        stats = discover(
+            view,
+            _Catalog(store),
+            limit=settings.discover_limit,
+            client=client,
+            rank=catalog_rank,
+            keep=keep,
+        )
         store.mark_schedule("discover")
         return {"sources": len(stats.sources), "inserted": stats.inserted}
 
-    fresh = store.fresh_boards(6)
-    pending = [company for company in companies if company.board not in fresh]
+    hour = datetime.now(timezone.utc).hour
+    pending = [company for company in companies if board_shard(company.board or company.name) == hour % SHARDS_PER_DAY]
     inserted = 0
     catalog = _Catalog(store)
+    state = {(source["kind"], source["board"]): source for source in store.list_sources()}
 
     def beat() -> None:
         if queue_id:
             store.touch_lock(queue_id)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [
-            pool.submit(_fetch_board, company, settings.discover_limit, settings.user_agent) for company in pending
-        ]
+    by_host: dict[str, list[CompanySource]] = defaultdict(list)
+    for company in pending:
+        try:
+            host = host_of(company.ats)
+        except KeyError:
+            continue
+        by_host[host].append(company)
+    futures = []
+    pools: list[ThreadPoolExecutor] = []
+    for group in by_host.values():
+        pool = ThreadPoolExecutor(max_workers=HOST_CONCURRENCY)
+        pools.append(pool)
+        for company in group:
+            meta = state.get((company.ats, company.board), {})
+            futures.append(
+                pool.submit(
+                    _fetch_board,
+                    company,
+                    settings.discover_limit,
+                    settings.user_agent,
+                    keep=keep,
+                    etag=meta.get("http_etag"),
+                    modified=meta.get("http_modified"),
+                )
+            )
+    try:
         for future in as_completed(futures):
-            company, postings, error = future.result()
+            company, postings, error, fetched = future.result()
             beat()
             if error:
                 log_event("discover.source_failed", source=company.name, error=error)
                 continue
+            if fetched is not None and fetched.missing:
+                store.disable_source(company.ats, company.board)
+                log_event("discover.source_missing", source=company.name, status=fetched.status)
+                continue
+            if fetched is not None:
+                store.mark_source_fetched(company.ats, company.board, etag=fetched.etag, modified=fetched.modified)
+            if fetched is not None and fetched.not_modified:
+                continue
             for posting in postings:
                 if catalog.upsert_job(posting) == "inserted":
                     inserted += 1
+    finally:
+        for pool in pools:
+            pool.shutdown(wait=True)
     if feeds:
         view = SimpleNamespace(
             companies=(),
@@ -206,11 +278,17 @@ def run_discover(
             discover_delay=0,
             user_agent=settings.user_agent,
         )
-        feed_stats = discover(view, catalog, limit=settings.discover_limit, rank=catalog_rank)
+        feed_stats = discover(view, catalog, limit=settings.discover_limit, rank=catalog_rank, keep=keep)
         inserted += feed_stats.inserted
     beat()
     store.mark_schedule("discover")
-    log_event("discover.done", sources=len(pending), inserted=inserted, skipped=len(companies) - len(pending))
+    log_event(
+        "discover.done",
+        sources=len(pending),
+        inserted=inserted,
+        skipped=len(companies) - len(pending),
+        shard=hour,
+    )
     return {"sources": len(pending), "inserted": inserted}
 
 
@@ -543,12 +621,22 @@ def prepare_top(store: Store, user_id: str, settings: WorkerSettings) -> int:
     profile = store.load_profile(user_id)
     if profile is None:
         return 0
+    flags = store.preferences_flags(user_id) or {}
+    cap = int(flags.get("daily_application_cap") or profile.preferences.daily_application_cap or 5)
+    tz = str(flags.get("timezone") or "Asia/Kolkata")
+    run_limit = prepare_run_limit(
+        per_run=settings.prepare_limit,
+        daily_cap=cap,
+        prepared_today=store.prepared_today(user_id, tz),
+    )
+    if run_limit <= 0:
+        return 0
     provider, source = provider_for(store, user_id, settings)
     jobs = [
         job
-        for job in store.matches_to_prepare(user_id, profile.preferences.prepare_min_score, settings.prepare_limit * 5)
+        for job in store.matches_to_prepare(user_id, profile.preferences.prepare_min_score, run_limit * 5)
         if title_fits(profile.preferences.target_titles, job.title)
-    ][: settings.prepare_limit]
+    ][:run_limit]
     made = 0
     try:
         for job in jobs:
@@ -658,6 +746,10 @@ def _submit_decision(
     already = application.get("status") in {"submitted", "submit_unconfirmed"} or (
         bool(job_id) and store.has_submit_audit(user_id, job_id)
     )
+    tz = str(flags.get("timezone") or "Asia/Kolkata")
+    min_label = str(flags.get("auto_submit_min_label") or "partial")
+    if min_label not in {"strong", "partial"}:
+        min_label = "partial"
     ctx = SubmitContext(
         source=source,
         policy_on=bool(flags.get("auto_submit")),
@@ -670,7 +762,7 @@ def _submit_decision(
         challenge=challenge,
         prompt_injection=bool(review.get("prompt_injection") or injection_note(page)),
         validation_ok=bool(application.get("validation_ok")),
-        submits_today=store.submits_today(user_id),
+        submits_today=store.submits_today(user_id, tz),
         daily_cap=int(flags.get("daily_application_cap") or 5),
         company_recent=store.company_recent(user_id, company, days) if company else False,
         ats=str(application.get("ats") or (plan.ats if plan is not None else "")),
@@ -680,6 +772,8 @@ def _submit_decision(
         strong_only=bool(flags.get("auto_submit_strong_only")),
         form_gap=form_gap or "",
         llm_block=llm_block,
+        min_label=min_label,
+        company_today=store.company_submitted_today(user_id, company, tz) if company else False,
     )
     return decide(ctx)
 
@@ -701,11 +795,24 @@ def _maybe_auto_apply(store: Store, user_id: str, application_id: str, settings:
     if not allowed:
         _remember_hold(store, user_id, application, reason)
         return
+    tz = str(flags.get("timezone") or "Asia/Kolkata")
+    cap = int(flags.get("daily_application_cap") or 5)
+    when = next_submit_at(
+        datetime.now(timezone.utc),
+        tz,
+        daily_cap=cap,
+        queued_in=lambda start, end: store.submit_count_between(user_id, start, end),
+        jitter_seconds=random.SystemRandom().randrange(0, 15 * 60),
+    )
+    if when is None:
+        _remember_hold(store, user_id, application, "no open hour left under the daily cap")
+        return
     store.enqueue(
         "apply",
         user_id,
         {"application_id": application_id, "mode": "submit", "source": "auto"},
         f"apply:{application_id}:submit",
+        run_after=when,
     )
 
 
