@@ -19,12 +19,15 @@ from jobpilot.apply.forms import (
     dedupe_fields,
     fetch_greenhouse_questions,
     injection_note,
+    missing_core_fields,
     plan_from_questions,
     redact_sensitive,
     render_page,
+    resolve_form_url,
     screenshot_b64,
 )
 from jobpilot.apply.mapping import FieldPlan, field_needs_answer, is_option_only
+from jobpilot.apply.open_ended import fill_open_ended, llm_submit_block
 from jobpilot.apply.policy import SubmitContext, decide
 from jobpilot.apply.runner import SUBMIT_PHRASE, MemoryFiller, apply_html, execute_plan
 from jobpilot.apply.standing import StandingAnswers, parse_sensitive
@@ -41,6 +44,7 @@ from jobpilot.score.places import location_hits
 from jobpilot.score.prefilter import hash_embed, profile_text, title_score
 from jobpilot.score.providers import LLMProvider, build_provider
 from jobpilot.score.rank import score_job
+from jobpilot.tailor.pdf import uploadable_resume
 from jobpilot.tailor.pipeline import tailor_job
 from jobpilot.textutil import normalize_question, safe_id
 from jobpilot.worker.crypto import EncryptionError, decrypt_secret
@@ -49,7 +53,7 @@ from jobpilot.worker.log import log_event
 from jobpilot.worker.notify import build_notifier
 from jobpilot.worker.paths import quote_storage_path, safe_resume_path
 from jobpilot.worker.safehttp import UnsafeURL, is_public_http_url, public_get
-from jobpilot.worker.settings import WorkerSettings
+from jobpilot.worker.settings import WorkerSettings, platform_token_cap
 from jobpilot.worker.store import Store
 
 
@@ -82,7 +86,8 @@ def provider_for(store: Store, user_id: str, settings: WorkerSettings) -> tuple[
     """Platform keys stop at the monthly cap. A user's own key does not spend that cap."""
     from jobpilot.worker.crypto import decrypt_secret
 
-    tokens, calls, token_cap, call_cap = store.usage(user_id)
+    tokens, calls, stored_cap, call_cap = store.usage(user_id)
+    token_cap = platform_token_cap(stored_cap, settings.monthly_token_cap)
     ciphertext = store.user_key_ciphertext(user_id)
     api_key = None
     source = "none"
@@ -113,10 +118,7 @@ def charge(store: Store, user_id: str, provider: Metered | None, source: str) ->
     if provider is None or provider.calls == 0:
         return
     tokens = max(1, provider.chars // 4)
-    if source == "user":
-        store.add_usage(user_id, tokens, provider.calls)
-        return
-    store.add_usage(user_id, tokens, provider.calls)
+    store.add_usage(user_id, tokens, provider.calls, byo=source == "user")
 
 
 def _fetch_board(
@@ -186,8 +188,7 @@ def run_discover(
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         futures = [
-            pool.submit(_fetch_board, company, settings.discover_limit, settings.user_agent)
-            for company in pending
+            pool.submit(_fetch_board, company, settings.discover_limit, settings.user_agent) for company in pending
         ]
         for future in as_completed(futures):
             company, postings, error = future.result()
@@ -216,6 +217,7 @@ def run_discover(
 def _rank_survivors(profile: Profile, preliminary: list[tuple[JobPosting, Any]], limit: int) -> list[str]:
     """Title and city first, then score. The caller already ran the cheap prefilter on every job."""
     survivors = [item for item in preliminary if item[1].label not in {"reject", "filtered"}]
+
     def _score_value(record: Any) -> float:
         value = getattr(record, "final_score", None)
         if value is None:
@@ -290,8 +292,7 @@ def _review_payload(plan: Any, execution: Any | None = None) -> dict[str, Any]:
         payload["blocked_reason"] = execution.blocked_reason
         payload["submitted"] = execution.submitted
         payload["actions"] = [
-            {"action": action, "selector": selector, "value": value}
-            for action, selector, value in execution.actions
+            {"action": action, "selector": selector, "value": value} for action, selector, value in execution.actions
         ]
     return payload
 
@@ -346,11 +347,11 @@ def _attach_render(
     standing: StandingAnswers | None = None,
 ) -> Any:
     """Open the real application URL for a screenshot, and for fields when the API had none."""
-    target = application_url(job.source, job.url)
+    target = resolve_form_url(application_url(job.source, job.url), "", job.source)
     if not target or not is_public_http_url(target):
         return plan
     try:
-        rendered, shot, challenge = render_page(target)
+        rendered, shot, challenge = render_page(target, source=job.source)
     except Exception as exc:
         log_event("form.browser_failed", job_id=job.id, error=type(exc).__name__)
         return plan
@@ -360,18 +361,21 @@ def _attach_render(
     encoded = screenshot_b64(shot)
     if encoded:
         notes["screenshot_jpeg"] = encoded
-    if len(plan.fields) < 2:
-        plan, _execution = apply_html(
-            rendered,
-            url=target,
-            profile=profile,
-            answers=answers,
-            cover=cover,
-            resume_path=resume_path,
-            mode="dry-run",
-            standing=standing,
-        )
-        plan.fields = dedupe_fields(plan.fields)
+    resolved = resolve_form_url(target, rendered, job.source)
+    rendered_plan, _execution = apply_html(
+        rendered,
+        url=resolved,
+        profile=profile,
+        answers=answers,
+        cover=cover,
+        resume_path=resume_path,
+        mode="dry-run",
+        standing=standing,
+    )
+    rendered_plan.fields = dedupe_fields(rendered_plan.fields)
+    thin = len(plan.fields) < 2 or job.source == "ashby" or missing_core_fields(plan) is not None
+    if thin and len(rendered_plan.fields) >= len(plan.fields):
+        plan = rendered_plan
         notes["form_source"] = "playwright"
     if challenge:
         notes["human_challenge"] = challenge
@@ -423,10 +427,11 @@ def _form_plan(
                 notes["form_source"] = "greenhouse_questions"
         except Exception as exc:
             log_event("form.api_failed", job_id=job.id, error=type(exc).__name__)
+    page_url = resolve_form_url(job.url, html, job.source) or job.url or "https://example.invalid/apply"
     if plan is None or len(plan.fields) < 2:
         plan, _execution = apply_html(
             html,
-            url=application_url(job.source, job.url) or job.url or "https://example.invalid/apply",
+            url=page_url,
             profile=profile,
             answers=answers,
             cover=cover,
@@ -438,7 +443,9 @@ def _form_plan(
         notes.setdefault("form_source", "html")
     else:
         plan = redact_sensitive(plan)
-    if render and job.url:
+    embedded = page_url.rstrip("/") != (application_url(job.source, job.url) or job.url).rstrip("/")
+    needs_browser = len(plan.fields) < 2 or job.source == "ashby" or embedded or missing_core_fields(plan) is not None
+    if render and job.url and needs_browser:
         plan = _attach_render(job, plan, notes, profile, answers, cover, resume_path, standing)
     if injection:
         notes["prompt_injection"] = notes.get("prompt_injection") or injection
@@ -469,26 +476,52 @@ def prepare_application(
     if record.cover_note and not cover_file.exists():
         cover_file.parent.mkdir(parents=True, exist_ok=True)
         cover_file.write_text(record.cover_note, encoding="utf-8")
+    standing = load_standing(store, user_id, settings)
+    original = _original_pdf(store, user_id, settings)
+    resume_path = uploadable_resume(output, record.resume_md, original) or record.resume_path
+    if str(resume_path).casefold().endswith(".md"):
+        resume_path = ""
     plan, extra = _form_plan(
         job,
         profile,
         answers,
         cover=record.cover_note,
-        resume_path=record.resume_path,
+        resume_path=resume_path,
         cover_path=str(cover_file),
         html=page,
         settings=settings,
         render=html is None,
-        standing=load_standing(store, user_id, settings),
+        standing=standing,
     )
+    if provider is not None:
+        fill_open_ended(
+            plan,
+            profile=profile,
+            company=job.company,
+            title=job.title,
+            description=job.description,
+            resume_text=record.resume_md,
+            standing=standing,
+            provider=provider,
+            allow=_allow_llm(store, user_id),
+        )
     review = _review_payload(plan)
     review.update(extra)
+    gap = _form_gap(plan, str(extra.get("form_source") or ""))
+    wall = f"{plan.human_challenge} detected" if plan.human_challenge else ""
+    if not wall and not plan.supported:
+        wall = plan.manual_reason or "this ATS is not supported"
+    status = "needs_you" if gap or wall else "prepared"
+    if gap:
+        review["hold_reason"] = gap
+    elif wall:
+        review["hold_reason"] = wall
     application_id = store.save_application(
         user_id,
         job,
-        status="prepared",
+        status=status,
         ats=plan.ats,
-        notes=plan.manual_reason or plan.human_challenge or "",
+        notes=gap or wall or "",
         resume_md=record.resume_md,
         cover_note=record.cover_note,
         summary=record.summary,
@@ -513,17 +546,13 @@ def prepare_top(store: Store, user_id: str, settings: WorkerSettings) -> int:
     provider, source = provider_for(store, user_id, settings)
     jobs = [
         job
-        for job in store.matches_to_prepare(
-            user_id, profile.preferences.prepare_min_score, settings.prepare_limit * 5
-        )
+        for job in store.matches_to_prepare(user_id, profile.preferences.prepare_min_score, settings.prepare_limit * 5)
         if title_fits(profile.preferences.target_titles, job.title)
     ][: settings.prepare_limit]
     made = 0
     try:
         for job in jobs:
-            application_id = prepare_application(
-                store, user_id, job, settings, provider=provider, source="none"
-            )
+            application_id = prepare_application(store, user_id, job, settings, provider=provider, source="none")
             if application_id:
                 made += 1
                 _maybe_auto_apply(store, user_id, application_id, settings)
@@ -587,6 +616,7 @@ def _submit_decision(
     page: str,
     plan: Any | None = None,
     job_open: bool = True,
+    form_source: str = "",
 ) -> tuple[bool, str]:
     flags = store.preferences_flags(user_id) or {}
     review = application.get("review") if isinstance(application.get("review"), dict) else {}
@@ -595,27 +625,29 @@ def _submit_decision(
         challenge = str(plan.human_challenge)
     elif review.get("human_challenge"):
         challenge = str(review.get("human_challenge"))
-    unanswered = 0
-    if plan is not None:
-        unanswered = sum(1 for field in plan.fields if field_needs_answer(field))
-    elif review.get("fields"):
-        unanswered = sum(
-            1
+    fields = list(plan.fields) if plan is not None else []
+    if plan is None and review.get("fields"):
+        fields = [
+            FieldPlan(
+                str(item.get("selector") or ""),
+                str(item.get("label") or ""),
+                str(item.get("kind") or ""),
+                str(item.get("action") or ""),
+                item.get("value") if isinstance(item.get("value"), str) else None,
+                str(item.get("source") or ""),
+                required=bool(item.get("required")),
+                confidence=float(item["confidence"]) if isinstance(item.get("confidence"), (int, float)) else None,
+            )
             for item in review.get("fields") or []
             if isinstance(item, dict)
-            and field_needs_answer(
-                FieldPlan(
-                    str(item.get("selector") or ""),
-                    str(item.get("label") or ""),
-                    str(item.get("kind") or ""),
-                    str(item.get("action") or ""),
-                    item.get("value") if isinstance(item.get("value"), str) else None,
-                    str(item.get("source") or ""),
-                )
-            )
-        )
-    elif review.get("unknown_questions"):
+        ]
+    unanswered = sum(1 for field in fields if field_needs_answer(field) and field.source != "llm")
+    if plan is None and not fields and review.get("unknown_questions"):
         unanswered = sum(1 for item in review.get("unknown_questions") or [] if not is_option_only(str(item)))
+    allow_llm = flags.get("auto_submit_allow_llm_answers")
+    llm_block = llm_submit_block(fields, allow=True if allow_llm is None else bool(allow_llm)) if fields else ""
+    source_name = form_source or str(review.get("form_source") or "")
+    form_gap = _form_gap(plan, source_name) if plan is not None else ""
     match = store.match_verdict(user_id, str(application.get("job_id") or "")) if application.get("job_id") else None
     label = str(match["label"]) if match else "partial"
     score = float(match["final_score"]) if match and match["final_score"] is not None else 0.0
@@ -633,7 +665,7 @@ def _submit_decision(
         global_live=bool(settings.allow_live_submit),
         label=label,
         score=score,
-        min_score=float(flags.get("auto_submit_min_score") or 0.70),
+        min_score=0.65 if flags.get("auto_submit_min_score") is None else float(flags["auto_submit_min_score"]),
         unanswered=unanswered,
         challenge=challenge,
         prompt_injection=bool(review.get("prompt_injection") or injection_note(page)),
@@ -645,6 +677,9 @@ def _submit_decision(
         allowlist=allowlist,
         job_open=job_open,
         already_submitted=already,
+        strong_only=bool(flags.get("auto_submit_strong_only")),
+        form_gap=form_gap or "",
+        llm_block=llm_block,
     )
     return decide(ctx)
 
@@ -674,16 +709,107 @@ def _maybe_auto_apply(store: Store, user_id: str, application_id: str, settings:
     )
 
 
+def _allow_llm(store: Store, user_id: str) -> bool:
+    if not hasattr(store, "preferences_flags"):
+        return True
+    flags = store.preferences_flags(user_id) or {}
+    raw = flags.get("auto_submit_allow_llm_answers")
+    return True if raw is None else bool(raw)
+
+
+def _form_gap(plan: Any, form_source: str) -> str:
+    """Empty rendered forms block. Greenhouse's question API does not list name or email."""
+    if plan is None or not plan.supported or plan.human_challenge:
+        return ""
+    if not plan.fields:
+        return missing_core_fields(plan) or ""
+    if form_source == "greenhouse_questions":
+        return ""
+    if form_source in {"html", "playwright"}:
+        return missing_core_fields(plan) or ""
+    return ""
+
+
+def _takeover_reason(plan: Any, execution: Any) -> str:
+    if plan.human_challenge:
+        return f"{plan.human_challenge} detected"
+    if getattr(execution, "status", "") == "needs_human":
+        reason = execution.blocked_reason or "login"
+        return reason if "detected" in str(reason) else f"{reason} detected"
+    if getattr(execution, "status", "") == "manual" or (not plan.supported and plan.manual_reason):
+        return plan.manual_reason or "this ATS is not supported"
+    return ""
+
+
+def _original_pdf(store: Store, user_id: str, settings: WorkerSettings) -> bytes | None:
+    if not hasattr(store, "primary_resume"):
+        return None
+    row = store.primary_resume(user_id)
+    if not row:
+        return None
+    name = f"{row.get('filename') or ''} {row.get('mime_type') or ''}".casefold()
+    if "pdf" not in name:
+        return None
+    try:
+        return download_resume(settings, user_id, str(row["storage_path"]))
+    except Exception:
+        return None
+
+
+def _draft_answers(
+    store: Store,
+    user_id: str,
+    settings: WorkerSettings,
+    plan: Any,
+    profile: Profile,
+    *,
+    company: str,
+    title: str,
+    description: str,
+    resume_text: str,
+) -> None:
+    if not hasattr(store, "usage"):
+        return
+    provider, source = provider_for(store, user_id, settings)
+    if provider is None:
+        return
+    try:
+        fill_open_ended(
+            plan,
+            profile=profile,
+            company=company,
+            title=title,
+            description=description,
+            resume_text=resume_text,
+            standing=load_standing(store, user_id, settings),
+            provider=provider,
+            allow=_allow_llm(store, user_id),
+        )
+    finally:
+        charge(store, user_id, provider, source)
+
+
+def submit_eligible(store: Store, user_id: str, settings: WorkerSettings) -> dict[str, int]:
+    """Submit every open application that passes the same policy as auto-submit."""
+    submitted = 0
+    held = 0
+    for row in store.open_applications(user_id):
+        result = run_apply(store, user_id, str(row["id"]), settings, mode="submit", source="bulk")
+        if result.get("status") in {"submitted", "submit_unconfirmed"}:
+            submitted += 1
+        else:
+            held += 1
+    return {"submitted": submitted, "held": held}
+
+
 def product_status(execution_status: str, *, current: str | None = None) -> str:
     """A dry run stays in review. Only a real submit marks the row approved-or-submitted."""
     if execution_status == "submitted":
         return "submitted"
     if execution_status == "submit_unconfirmed":
         return "submit_unconfirmed"
-    if execution_status in {"needs_human", "needs_answers"}:
+    if execution_status in {"needs_human", "needs_answers", "manual"}:
         return "needs_you"
-    if execution_status == "manual":
-        return "manual"
     if current == "approved":
         return "approved"
     return "prepared"
@@ -711,17 +837,16 @@ def run_apply(
     url = (job.url if job else "") or application["url"]
     page = html if html is not None else _fetch_html(url, settings)
     wanted = mode if mode in {"dry-run", "submit"} else "dry-run"
-    if wanted == "submit" and source != "auto" and application["status"] != "approved":
+    if wanted == "submit" and source not in {"auto", "bulk"} and application["status"] != "approved":
         wanted = "dry-run"
     confirm = SUBMIT_PHRASE if wanted == "submit" else None
     detection = detect_ats(url or "", page)
     destination = Path("data/tailored") / user_id / safe_id(application["job_id"] or application_id)
-    destination.mkdir(parents=True, exist_ok=True)
-    resume_path = ""
-    if application["resume_md"]:
-        resume_file = destination / "resume.md"
-        resume_file.write_text(application["resume_md"], encoding="utf-8")
-        resume_path = str(resume_file)
+    resume_path = uploadable_resume(
+        destination,
+        application.get("resume_md") or "",
+        _original_pdf(store, user_id, settings),
+    )
     cover_path = ""
     if application["cover_note"]:
         cover_file = destination / "cover.md"
@@ -750,8 +875,19 @@ def run_apply(
         cover_path=cover_path,
         html=page,
         settings=settings,
-        render=html is None and wanted != "submit",
+        render=html is None,
         standing=load_standing(store, user_id, settings),
+    )
+    _draft_answers(
+        store,
+        user_id,
+        settings,
+        plan,
+        profile,
+        company=job.company,
+        title=job.title,
+        description=job.description,
+        resume_text=application.get("resume_md") or "",
     )
     hold_reason = ""
     if wanted == "submit":
@@ -765,6 +901,7 @@ def run_apply(
             page=page,
             plan=plan,
             job_open=posting_open,
+            form_source=str(extra.get("form_source") or ""),
         )
         if not allowed:
             wanted = "dry-run"
@@ -833,6 +970,14 @@ def run_apply(
         execution_status = "submit_unconfirmed"
         hold_reason = "submit was clicked but the confirmation page was not recognised"
     status = product_status(execution_status, current=str(application["status"]))
+    gap = _form_gap(plan, str(extra.get("form_source") or ""))
+    wall = _takeover_reason(plan, execution)
+    if gap and status not in {"submitted", "submit_unconfirmed"}:
+        status = "needs_you"
+        hold_reason = gap
+    elif wall and status not in {"submitted", "submit_unconfirmed"}:
+        status = "needs_you"
+        hold_reason = hold_reason or wall
     previous = application["review"] if isinstance(application["review"], dict) else {}
     review = {**previous, **_review_payload(plan, execution)}
     for key in ("screenshot_jpeg", "form_source", "prompt_injection", "human_challenge"):
@@ -982,24 +1127,47 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
         log_event("replan.finished", user_id=user_id, application_id=application_id, outcome="missing", wrote=False)
         return "missing"
     page = _fetch_html(job.url, settings)
+    standing = load_standing(store, user_id, settings)
+    destination = Path("data/tailored") / user_id / safe_id(application["job_id"] or application_id)
+    resume_path = uploadable_resume(
+        destination,
+        application.get("resume_md") or "",
+        _original_pdf(store, user_id, settings),
+    )
     plan, extra = _form_plan(
         job,
         profile,
         _answers(store, user_id),
         cover=application["cover_note"] or "",
-        resume_path="",
+        resume_path=resume_path,
         cover_path="",
         html=page,
         settings=settings,
-        render=False,
-        standing=load_standing(store, user_id, settings),
+        render=True,
+        standing=standing,
     )
-    status = "needs_you" if any(field_needs_answer(field) for field in plan.fields) else "prepared"
+    _draft_answers(
+        store,
+        user_id,
+        settings,
+        plan,
+        profile,
+        company=job.company,
+        title=job.title,
+        description=job.description,
+        resume_text=str(application.get("resume_md") or ""),
+    )
+    gap = _form_gap(plan, str(extra.get("form_source") or ""))
+    blocked = gap or any(field_needs_answer(field) for field in plan.fields)
+    status = "needs_you" if blocked else "prepared"
     review = application["review"] if isinstance(application["review"], dict) else {}
     review = {**review, **_review_payload(plan)}
     review.update(extra)
-    if status == "needs_you":
-        review["hold_reason"] = "unanswered required field"
+    if gap:
+        review["hold_reason"] = gap
+    elif status == "needs_you":
+        llm_reason = llm_submit_block(plan.fields, allow=_allow_llm(store, user_id))
+        review["hold_reason"] = llm_reason or "unanswered required field"
     else:
         review.pop("hold_reason", None)
     store.record_apply(

@@ -28,6 +28,19 @@ export function RunPipeline({ userId }: { userId: string }) {
     }
   }
 
+  async function submitEligible() {
+    setPending(true);
+    setError(null);
+    try {
+      await enqueueWork("submit_eligible", {}, minuteKey("submit-eligible", userId));
+      router.refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not queue submissions");
+    } finally {
+      setPending(false);
+    }
+  }
+
   return (
     <div className="flex flex-wrap gap-2">
       <Button onClick={() => void run(false)} disabled={pending}>
@@ -35,6 +48,9 @@ export function RunPipeline({ userId }: { userId: string }) {
       </Button>
       <Button variant="outline" onClick={() => void run(true)} disabled={pending}>
         Rescore
+      </Button>
+      <Button variant="outline" onClick={() => void submitEligible()} disabled={pending}>
+        Submit all eligible
       </Button>
       {error ? <p className="mt-2 text-sm text-destructive">{error}</p> : null}
     </div>

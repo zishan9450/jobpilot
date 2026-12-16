@@ -184,13 +184,19 @@ apply
   other ATS        -> status manual
 ```
 
-Kinds a user may enqueue: `refresh`, `extract_resume`, `prepare_application`, `apply`, `revalidate_application`. `discover` is enqueued by the worker, not by the browser.
+Kinds a user may enqueue: `refresh`, `extract_resume`, `prepare_application`, `apply`, `revalidate_application`, `replan_application`, `evaluate_application`, `submit_eligible`. `discover` is enqueued by the worker, not by the browser. Changing standing answers, the answer bank, or settings calls `enqueue_apply_evaluations()`, which queues one `evaluate_application` per held, prepared, or approved application. A queued or running evaluation is left alone. A finished one can be queued again.
 
 Idempotency keys are unique per user among queued and running jobs. A double click returns that user's row and never another user's. A finished key can be used again, so the person can repeat an action. The web app also prefixes the key with the user id. Failed jobs retry with backoff (about 30s, then 2 minutes) and stop after three attempts. A job that dies on its last attempt is marked failed when the lock goes stale, instead of staying `running`. Handlers upsert, so a retry does not duplicate a match or an application.
 
 Auto-apply is off by default. When it is on, the worker may enqueue a live submit for a prepared, valid, supported application, up to `daily_application_cap` (1–25, default 5). The cap counts submissions and submit attempts for the current UTC day. The default approve button in the UI is a dry-run: the person sees the filled plan and nothing is sent. Live submit is a second action on that page, or the auto-apply path. Both still stop on a login wall or captcha.
 
-`JOBPILOT_ALLOW_LIVE_SUBMIT` defaults to off. Set it to `1` before an explicit approve-and-submit or auto-submit may press the final button. Leaving it unset forces every apply into a dry run.
+`JOBPILOT_ALLOW_LIVE_SUBMIT` defaults to off. Set it to `1` before an explicit approve-and-submit, **Submit all eligible**, or auto-submit may press the final button. Leaving it unset forces every apply into a dry run.
+
+The tailored resume is rendered to PDF and that file is the upload. If there is no tailored text, the worker falls back to the user's original PDF in storage. A `.md` path is never uploaded. Ashby pages and Greenhouse embeds are rendered in Playwright (or rewritten to `job-boards.greenhouse.io` / `boards.greenhouse.io`) before the field plan is trusted. A plan with no fields, or an HTML plan missing name, email, or a PDF resume, is saved as `needs_you`. Greenhouse's questions API omits those standard inputs, so that source is trusted when it returned questions. Captcha, login, and an unsupported ATS also land on `needs_you` with a reason.
+
+Optional unknown questions are skipped. Required free-text questions can be drafted from the resume, profile, and non-sensitive standing answers, then checked with `validate_prose`. Arbitration, visa or sponsorship not already answered, salary not already answered, EEO, criminal history, and start date are never drafted. Each answer records `source` (`standing`, `profile`, `answer_bank`, `llm`) and the review page shows LLM drafts with a confidence. `auto_submit_allow_llm_answers` defaults to true. A draft below 0.75, or any draft when that setting is off, blocks auto-submit. `auto_submit_strong_only` defaults to false. New preference rows default `auto_submit_min_score` to 0.65. Existing rows keep their stored score.
+
+**Submit all eligible** uses the same gates as auto-submit except that the auto-submit toggle itself is not required, because the click is the consent. The global live switch, score, label, allowlist, cap, cooldown, required answers, form, and confidence gates still apply.
 
 ## Fact lock
 
@@ -222,7 +228,7 @@ The web tier is stateless and scales on Vercel. Sessions are cookies. There is n
 
 - The prefilter and the feature-hash embedding are local. Most postings never reach a model.
 - LLM calls happen for scoring survivors and for one tailor draft per prepared application, plus resume extraction once per upload.
-- Each call records an estimated token count (`characters / 4`) against `usage_monthly`. Platform-key users stop receiving model calls at `quota_limits.monthly_token_cap` (default 200_000) and fall back to the deterministic scorer and template. Bring-your-own keys are still metered but do not consume the platform cap.
+- Each call records an estimated token count (`characters / 4`) against `usage_monthly`. Platform-key users stop receiving model calls at `quota_limits.monthly_token_cap` (default 200_000). `MONTHLY_TOKEN_CAP`, when set on the worker, overrides that row. A bring-your-own OpenAI key is stored as `user_secrets` ciphertext and is checked before the platform key. Its usage is written to `byo_tokens_in` and `byo_llm_calls` and does not increment `tokens_in` or the platform cap. When the platform cap is exhausted and no user key is stored, scoring and drafts fall back to the deterministic path and required free-text questions stay in `needs_you`.
 - Discovery stores a bounded number of postings per source (`DISCOVER_LIMIT`, default 80).
 - Prepare builds at most `PREPARE_LIMIT` packets per user per refresh (default 8).
 - Daily application cap is per user.

@@ -512,6 +512,57 @@ class Store:
             (user_id,),
         )
 
+    def primary_resume(self, user_id: str) -> dict[str, Any] | None:
+        return self.conn.execute(
+            """
+            select storage_path, filename, mime_type
+            from resumes
+            where user_id = %s
+            order by is_primary desc, created_at desc
+            limit 1
+            """,
+            (user_id,),
+        ).fetchone()
+
+    def open_applications(self, user_id: str) -> list[dict[str, Any]]:
+        return list(
+            self.conn.execute(
+                """
+                select id::text as id, status
+                from applications
+                where user_id = %s
+                  and status in ('prepared', 'approved', 'needs_you')
+                order by updated_at
+                """,
+                (user_id,),
+            ).fetchall()
+        )
+
+    def enqueue_evaluations(self, user_id: str) -> int:
+        """Re-plan held and prepared applications. One queued job per application."""
+        rows = self.open_applications(user_id)
+        queued = 0
+        for row in rows:
+            application_id = str(row["id"])
+            key = f"evaluate:{application_id}"
+            self.conn.execute(
+                """
+                insert into work_queue (kind, user_id, payload, idempotency_key)
+                values (
+                  'evaluate_application',
+                  %s::uuid,
+                  jsonb_build_object('application_id', %s::text),
+                  %s::text
+                )
+                on conflict (user_id, idempotency_key)
+                  where status in ('queued', 'running') and user_id is not null
+                  do nothing
+                """,
+                (user_id, application_id, key),
+            )
+            queued += 1
+        return queued
+
     def resume_row(self, user_id: str, resume_id: str) -> dict[str, Any] | None:
         return self.conn.execute(
             "select * from resumes where user_id = %s and id = %s",
@@ -540,8 +591,22 @@ class Store:
         call_cap = int(cap["monthly_llm_call_cap"]) if cap else 400
         return tokens, calls, token_cap, call_cap
 
-    def add_usage(self, user_id: str, tokens: int, calls: int) -> None:
+    def add_usage(self, user_id: str, tokens: int, calls: int, *, byo: bool = False) -> None:
         period = datetime.now(timezone.utc).strftime("%Y-%m")
+        if byo:
+            # Meter the user's own key without spending the platform cap.
+            self.conn.execute(
+                """
+                insert into usage_monthly (
+                  user_id, period, tokens_in, tokens_out, llm_calls, byo_tokens_in, byo_llm_calls
+                ) values (%s, %s, 0, 0, 0, %s, %s)
+                on conflict (user_id, period) do update set
+                  byo_tokens_in = usage_monthly.byo_tokens_in + excluded.byo_tokens_in,
+                  byo_llm_calls = usage_monthly.byo_llm_calls + excluded.byo_llm_calls
+                """,
+                (user_id, period, tokens, calls),
+            )
+            return
         self.conn.execute(
             """
             insert into usage_monthly (user_id, period, tokens_in, tokens_out, llm_calls)
@@ -618,7 +683,8 @@ class Store:
         return self.conn.execute(
             """
             select auto_apply, auto_submit, auto_submit_min_score, daily_application_cap,
-                   company_cooldown_days, ats_allowlist, pause_all, min_score
+                   company_cooldown_days, ats_allowlist, pause_all, min_score,
+                   auto_submit_strong_only, auto_submit_allow_llm_answers
             from preferences where user_id = %s
             """,
             (user_id,),
@@ -700,7 +766,7 @@ class Store:
             where user_id = %s
               and lower(company) = lower(%s)
               and status in ('submitted', 'submit_unconfirmed')
-              and coalesce(submitted_at, updated_at) > clock_timestamp() - make_interval(days => %s)
+              and coalesce(submitted_at, updated_at) > clock_timestamp() - make_interval(days => %s::int)
             limit 1
             """,
             (user_id, company, days),
@@ -739,7 +805,7 @@ class Store:
         row = self.conn.execute(
             """
             update applications
-            set review = coalesce(review, '{}'::jsonb) || jsonb_build_object('submit_claim', %s)
+            set review = coalesce(review, '{}'::jsonb) || jsonb_build_object('submit_claim', %s::text)
             where user_id = %s and id = %s
               and status not in ('submitted', 'submit_unconfirmed')
               and coalesce(review->>'submit_claim', '') = ''
@@ -775,7 +841,7 @@ class Store:
         self.conn.execute(
             """
             update pending_questions set status = 'answered'
-            where user_id = %s and id = any(%s)
+            where user_id = %s and id = any(%s::uuid[])
             """,
             (user_id, finished),
         )
@@ -837,11 +903,11 @@ class Store:
         self.conn.execute(
             """
             insert into work_queue (kind, user_id, payload, idempotency_key)
-            select %s, %s, %s, %s
+            select %s::text, %s::uuid, %s::jsonb, %s::text
             where not exists (
               select 1 from work_queue
-              where idempotency_key = %s
-                and user_id is not distinct from %s
+              where idempotency_key = %s::text
+                and user_id is not distinct from %s::uuid
             )
             on conflict do nothing
             """,

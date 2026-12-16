@@ -23,6 +23,20 @@ def _int(name: str, default: int) -> int:
     return int(raw)
 
 
+def _optional_int(name: str) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return None
+    return int(raw)
+
+
+def platform_token_cap(stored: int, override: int | None) -> int:
+    """MONTHLY_TOKEN_CAP overrides the per-user row. Unset keeps the stored cap."""
+    if override is not None:
+        return override
+    return stored
+
+
 @dataclass(frozen=True)
 class WorkerSettings:
     database_url: str
@@ -44,6 +58,7 @@ class WorkerSettings:
     prefilter_threshold: float
     user_agent: str = "jobpilot/0.1 (multi-tenant job search)"
     session_dir: Path = Path("data/sessions")
+    monthly_token_cap: int | None = None
 
 
 def load_worker_settings() -> WorkerSettings:
@@ -69,4 +84,5 @@ def load_worker_settings() -> WorkerSettings:
         llm_shortlist=_int("LLM_SHORTLIST", 15),
         discover_delay=float(os.environ.get("DISCOVER_DELAY_SECONDS") or 0.5),
         prefilter_threshold=float(os.environ.get("PREFILTER_THRESHOLD") or 0.18),
+        monthly_token_cap=_optional_int("MONTHLY_TOKEN_CAP"),
     )

@@ -68,6 +68,18 @@ Jobpilot is for a short list of roles you would actually take.
 - Workday, SmartRecruiters, iCIMS, Taleo, and SuccessFactors are detected and marked manual.
 - A privacy-consent checkbox is shown in the review and is ticked only as part of a confirmed submit.
 
+## Go-live checklist
+
+Live submit stays off until you do this. Do not point the mock script at a real employer.
+
+1. Apply `supabase/migrations/20261216190000_auto_apply_ready.sql` (`supabase db push`). It adds the strong-only and LLM-answer settings, sets the default auto-submit score for **new** preference rows to 0.65, and records bring-your-own token use separately. Existing rows keep their score.
+2. Redeploy the worker and the web app. Leave `JOBPILOT_ALLOW_LIVE_SUBMIT` unset or `0`.
+3. Run `python scripts/mock_ats_submit.py`. It must print `submitted=True` and a confirmation from the local mock form.
+4. Set `JOBPILOT_ALLOW_LIVE_SUBMIT=1` on the worker only, then restart it.
+5. Optional: set `MONTHLY_TOKEN_CAP` on the worker. Unset keeps `quota_limits.monthly_token_cap` (default 200000). A key saved in Settings is encrypted and its usage does not spend that cap.
+6. In Settings, turn on auto-submit and set the minimum score. Optional: auto-submit only strong matches, and allow or block LLM answers. **Submit all eligible** on the dashboard uses the same gates without requiring the auto-submit toggle. Approve + SUBMIT still sends one application you already approved.
+7. Captcha, login, an unsupported ATS, and a form missing name, email, or a PDF resume stay on `needs_you` and are not sent.
+
 ## How it fits together
 
 ```mermaid

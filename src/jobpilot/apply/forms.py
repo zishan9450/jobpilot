@@ -23,6 +23,7 @@ from jobpilot.apply.mapping import (
     is_option_only,
     match_option,
     resolve_answer,
+    settle_optional,
 )
 from jobpilot.apply.standing import StandingAnswers, is_sensitive_label
 from jobpilot.profile import Profile
@@ -126,6 +127,12 @@ def plan_from_questions(
     """Map a public question payload (Greenhouse-style) onto a dry-run plan."""
     fields: list[FieldPlan] = []
     unknown: list[str] = []
+    required = False
+
+    def push(field: FieldPlan) -> None:
+        field.required = required
+        fields.append(field)
+
     for question in questions:
         if not isinstance(question, dict):
             continue
@@ -141,26 +148,26 @@ def plan_from_questions(
         selector = name
         required = bool(question.get("required"))
         if is_option_only(label):
-            fields.append(FieldPlan(selector, label, kind, "skip", None, "option"))
+            push(FieldPlan(selector, label, kind, "skip", None, "option"))
             continue
         if sensitive_label(label) and "consent" in label.casefold() and not is_choice_kind(kind):
-            fields.append(FieldPlan(selector, label, kind, "skip", None, "consent"))
+            push(FieldPlan(selector, label, kind, "skip", None, "consent"))
             continue
         consent_words = ("privacy", "consent", "terms", "gdpr", "i agree")
         if is_choice_kind(kind) and any(word in label.casefold() for word in consent_words):
             if required:
-                fields.append(FieldPlan(selector, label, kind, "check", "Yes", "consent", label))
+                push(FieldPlan(selector, label, kind, "check", "Yes", "consent", label))
             else:
-                fields.append(FieldPlan(selector, label, kind, "consent", None, "human", label))
+                push(FieldPlan(selector, label, kind, "consent", None, "human", label))
             continue
         if "file" in kind:
             path = cover_path if "cover" in label.casefold() else resume_path
-            fields.append(FieldPlan(selector, label, "file", "upload", path, "profile"))
+            push(FieldPlan(selector, label, "file", "upload", path, "profile"))
             continue
         key = _profile_key(label)
         if key in {"resume", "cover"}:
             path = cover_path or cover if key == "cover" else resume_path
-            fields.append(FieldPlan(selector, label, kind, "upload" if "file" in kind else "fill", path, "profile"))
+            push(FieldPlan(selector, label, kind, "upload" if "file" in kind else "fill", path, "profile"))
             continue
         profile_value = _profile_value(profile, key, cover) if key else ""
         resolved = resolve_answer(label, profile, standing, answers)
@@ -186,22 +193,23 @@ def plan_from_questions(
                         option = bank_option
                         source = "answer_bank"
             if option:
-                fields.append(FieldPlan(selector, label, kind, "select", option, source or "standing", label))
+                push(FieldPlan(selector, label, kind, "select", option, source or "standing", label))
                 continue
             if value and not options:
-                fields.append(FieldPlan(selector, label, kind, "fill", value, source or "standing", label))
+                push(FieldPlan(selector, label, kind, "fill", value, source or "standing", label))
                 continue
             unknown.append(label)
-            fields.append(FieldPlan(selector, label, kind, "review", None, "needs you", label))
+            push(FieldPlan(selector, label, kind, "review", None, "needs you", label))
             continue
         if value:
-            fields.append(FieldPlan(selector, label, kind, "fill", value, source or "profile", label))
+            push(FieldPlan(selector, label, kind, "fill", value, source or "profile", label))
             continue
         unknown.append(label)
         action = "review" if sensitive_label(label) else "queue"
         source_name = "needs you" if action == "review" else "queued"
-        fields.append(FieldPlan(selector, label, kind, action, None, source_name, label))
+        push(FieldPlan(selector, label, kind, action, None, source_name, label))
     fields = dedupe_fields(fields)
+    unknown = settle_optional(fields, unknown)
     return ApplyPlan(
         ats=ats,
         url=url,
@@ -214,6 +222,84 @@ def plan_from_questions(
     )
 
 
+_BOARD_JOB = re.compile(
+    r"https?://(?:job-boards|boards)\.greenhouse\.io/([A-Za-z0-9_-]+)/jobs/(\d+)",
+    re.IGNORECASE,
+)
+_GH_FOR = re.compile(r"[?&]for=([A-Za-z0-9_-]+)", re.IGNORECASE)
+_GH_JID = re.compile(r"gh_jid=(\d+)", re.IGNORECASE)
+_ASHBY_JOB = re.compile(
+    r"https?://jobs\.ashbyhq\.com/([A-Za-z0-9_-]+)/([0-9a-f-]{8,})(?:/application)?",
+    re.IGNORECASE,
+)
+
+
+def resolve_form_url(url: str, html: str, source: str = "") -> str:
+    """Prefer the real Greenhouse or Ashby form over a company-site shell.
+
+    Embedded boards (Databricks and other company career pages) often return
+    no inputs until the iframe or gh_jid target is opened.
+    """
+    text = html or ""
+    found = url or ""
+    board_job = _BOARD_JOB.search(text) or _BOARD_JOB.search(found)
+    if board_job:
+        host = "job-boards" if "job-boards" in board_job.group(0) else "boards"
+        found = f"https://{host}.greenhouse.io/{board_job.group(1)}/jobs/{board_job.group(2)}"
+    else:
+        jid = _GH_JID.search(text) or _GH_JID.search(found)
+        board = _GH_FOR.search(text) or _GH_FOR.search(found)
+        if jid and board:
+            found = f"https://job-boards.greenhouse.io/{board.group(1)}/jobs/{jid.group(1)}"
+        else:
+            ashby = _ASHBY_JOB.search(text)
+            if ashby and "/application" not in (url or ""):
+                found = ashby.group(0).rstrip("/")
+    detected = source
+    if not detected:
+        if "greenhouse.io" in found or "gh_jid=" in found:
+            detected = "greenhouse"
+        elif "ashbyhq.com" in found:
+            detected = "ashby"
+        elif "lever.co" in found:
+            detected = "lever"
+    return application_url(detected, found or url)
+
+
+def missing_core_fields(plan: ApplyPlan, *, trust_standard: bool = False) -> str | None:
+    """Block auto-submit when the form did not render, or name/email/resume are absent.
+
+    Greenhouse's questions API lists custom questions and omits the standard
+    name, email, and resume inputs. Those plans set trust_standard.
+    """
+    if not plan.supported or plan.human_challenge:
+        return None
+    if not plan.fields:
+        return "the application form had no fields, so auto-submit is blocked"
+    if trust_standard:
+        return None
+    keys: set[str] = set()
+    has_resume = False
+    for field in plan.fields:
+        key = _profile_key(field.label or "")
+        if key:
+            keys.add(key)
+        value = (field.value or "").strip()
+        resume_like = key == "resume" or field.kind == "file" or field.action == "upload"
+        if resume_like and value and not value.casefold().endswith(".md"):
+            has_resume = True
+    missing: list[str] = []
+    if not ({"first_name", "full_name"} & keys):
+        missing.append("name")
+    if "email" not in keys:
+        missing.append("email")
+    if not has_resume:
+        missing.append("resume")
+    if not missing:
+        return None
+    return "the form is missing " + ", ".join(missing) + ", so auto-submit is blocked"
+
+
 def fetch_greenhouse_questions(board: str, external_id: str, client: Any) -> list[dict[str, Any]]:
     url = f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs/{external_id}?questions=true"
     payload = client.get_json(url)
@@ -223,26 +309,40 @@ def fetch_greenhouse_questions(board: str, external_id: str, client: Any) -> lis
     return [item for item in questions if isinstance(item, dict)]
 
 
-def render_page(url: str, *, timeout_ms: int = 25000) -> tuple[str, bytes | None, str | None]:
-    """Load a public application page in headless Chromium. Does not click submit."""
+def render_page(
+    url: str,
+    *,
+    timeout_ms: int = 25000,
+    source: str = "",
+    html: str = "",
+) -> tuple[str, bytes | None, str | None]:
+    """Load a public application page in headless Chromium. Does not click submit.
+
+    Ashby and Greenhouse embeds are followed to the board URL, then the form
+    controls are waited on before the HTML is returned.
+    """
     from playwright.sync_api import sync_playwright
 
+    target = resolve_form_url(url, html, source)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page()
             install_public_route(page)
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            page.goto(target, wait_until="domcontentloaded", timeout=timeout_ms)
+            embedded = resolve_form_url(target, page.content(), source)
+            if embedded.rstrip("/") != target.rstrip("/"):
+                page.goto(embedded, wait_until="domcontentloaded", timeout=timeout_ms)
             try:
-                page.wait_for_selector("input, textarea, select", timeout=8000)
+                page.wait_for_selector("input, textarea, select", timeout=12000)
             except Exception:
                 pass
-            html = page.content()
-            challenge = detect_challenge(html)
+            html_out = page.content()
+            challenge = detect_challenge(html_out)
             # A captcha script stops submission. Fields already on the page are still read.
-            has_fields = "<input" in html.casefold() or "<textarea" in html.casefold()
+            has_fields = "<input" in html_out.casefold() or "<textarea" in html_out.casefold()
             shot = page.screenshot(type="jpeg", quality=40) if has_fields else None
-            return html, shot, challenge
+            return html_out, shot, challenge
         finally:
             browser.close()
 

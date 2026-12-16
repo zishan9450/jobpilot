@@ -19,7 +19,11 @@ export default async function DashboardPage({
   if (!profile || profile.onboarding_step !== "done") redirect("/onboarding");
   const { data: applications } = await supabase.from("applications").select("status");
   const period = new Date().toISOString().slice(0, 7);
-  const { data: usage } = await supabase.from("usage_monthly").select("tokens_in, llm_calls").eq("period", period).maybeSingle();
+  const { data: usage } = await supabase
+    .from("usage_monthly")
+    .select("tokens_in, llm_calls, byo_tokens_in, byo_llm_calls")
+    .eq("period", period)
+    .maybeSingle();
   const { data: quota } = await supabase.from("quota_limits").select("monthly_token_cap, monthly_llm_call_cap").maybeSingle();
   const { data: notifications } = await supabase
     .from("notifications")
@@ -95,7 +99,7 @@ export default async function DashboardPage({
           <CardTitle>This month</CardTitle>
         </CardHeader>
         <CardContent className="text-sm text-muted-foreground">
-          Estimated tokens {usage?.tokens_in ?? 0} of {quota?.monthly_token_cap ?? 200000}. Model calls {usage?.llm_calls ?? 0} of{" "}
+          Estimated tokens {usage?.tokens_in ?? 0} of {quota?.monthly_token_cap ?? 200000}. Your own key {usage?.byo_tokens_in ?? 0} tokens, {usage?.byo_llm_calls ?? 0} calls, not counted against that cap. Model calls {usage?.llm_calls ?? 0} of{" "}
           {quota?.monthly_llm_call_cap ?? 400}. A bring-your-own key does not spend the platform cap.
         </CardContent>
       </Card>

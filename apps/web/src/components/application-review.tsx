@@ -9,7 +9,25 @@ import { canApprove, canSubmit, dryRunHeadline, manualNextStep } from "@/lib/sta
 import { createClient } from "@/lib/supabase/client";
 import { minuteKey } from "@/lib/utils";
 
-type Field = { label?: string; action?: string; source?: string; value?: string | null };
+type Field = {
+  label?: string;
+  action?: string;
+  source?: string;
+  value?: string | null;
+  confidence?: number | null;
+  required?: boolean;
+};
+
+function provenance(field: Field): string {
+  if (field.source === "llm") {
+    const percent = typeof field.confidence === "number" ? ` · ${Math.round(field.confidence * 100)}%` : "";
+    return `drafted from your resume${percent}`;
+  }
+  if (field.source === "standing") return "standing answer";
+  if (field.source === "answer_bank") return "answer bank";
+  if (field.source === "profile") return "profile";
+  return "";
+}
 type Review = {
   fields?: Field[];
   unknown_questions?: string[];
@@ -146,7 +164,14 @@ export function ApplicationReview({
                 <span className="block text-muted-foreground">
                   {field.label} {field.action === "review" ? "· needs you" : ""}
                 </span>
-                <span>{field.action === "review" ? "Left for you. Not guessed." : field.value || "Needs an answer"}</span>
+                <span className={field.source === "llm" ? "font-medium" : undefined}>
+                  {field.source === "llm"
+                    ? field.value || "Draft withheld"
+                    : field.action === "review"
+                      ? "Left for you. Not guessed."
+                      : field.value || "Needs an answer"}
+                </span>
+                {provenance(field) ? <span className="block text-xs text-muted-foreground">{provenance(field)}</span> : null}
               </li>
             ))}
         </ul>

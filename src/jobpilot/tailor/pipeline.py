@@ -161,9 +161,13 @@ def tailor_job(
     resume = assemble_resume(profile, summary, bullet_ids)
     destination = output_dir / safe_id(job.id)
     destination.mkdir(parents=True, exist_ok=True)
-    resume_path = destination / "resume.md"
+    from jobpilot.tailor.pdf import markdown_to_pdf
+
+    resume_md_path = destination / "resume.md"
+    resume_path = destination / "resume.pdf"
     cover_path = destination / "cover.md"
-    resume_path.write_text(resume, encoding="utf-8")
+    resume_md_path.write_text(resume, encoding="utf-8")
+    resume_path.write_bytes(markdown_to_pdf(resume))
     cover_path.write_text(cover, encoding="utf-8")
     (destination / "validation.json").write_text(
         json.dumps(

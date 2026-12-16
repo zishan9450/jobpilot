@@ -14,3 +14,9 @@ export async function enqueueWork(kind: string, payload: Record<string, unknown>
   });
   if (error) throw new Error(error.message);
 }
+
+export async function enqueueEvaluations() {
+  const supabase = createClient();
+  const { error } = await supabase.rpc("enqueue_apply_evaluations");
+  if (error) throw new Error(error.message);
+}

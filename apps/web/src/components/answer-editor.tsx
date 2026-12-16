@@ -5,6 +5,7 @@ import { useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { enqueueEvaluations } from "@/lib/enqueue";
 import { createClient } from "@/lib/supabase/client";
 import { answerSchema } from "@/lib/validation";
 
@@ -50,6 +51,11 @@ export function AnswerEditor({
       setQuestion("");
       setAnswer("");
       setError(null);
+      try {
+        await enqueueEvaluations();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Saved, but applications were not rechecked");
+      }
       router.refresh();
     }
   }
@@ -58,7 +64,14 @@ export function AnswerEditor({
     const supabase = createClient();
     const { error: deleteError } = await supabase.from("answer_bank").delete().eq("id", id);
     if (deleteError) setError(deleteError.message);
-    else router.refresh();
+    else {
+      try {
+        await enqueueEvaluations();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Deleted, but applications were not rechecked");
+      }
+      router.refresh();
+    }
   }
 
   return (

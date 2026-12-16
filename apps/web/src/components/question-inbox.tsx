@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { createClient } from "@/lib/supabase/client";
-import { enqueueWork } from "@/lib/enqueue";
+import { enqueueEvaluations, enqueueWork } from "@/lib/enqueue";
 import { minuteKey } from "@/lib/utils";
 import { answerSchema } from "@/lib/validation";
 
@@ -57,11 +57,14 @@ export function QuestionInbox({
     const applicationId = questions.find((item) => item.id === id)?.application_id;
     if (standing[id] !== false && applicationId) {
       try {
-        await enqueueWork(
-          "replan_application",
-          { application_id: applicationId },
-          minuteKey("replan", applicationId),
-        );
+        await Promise.all([
+          enqueueWork(
+            "replan_application",
+            { application_id: applicationId },
+            minuteKey("replan", applicationId),
+          ),
+          enqueueEvaluations(),
+        ]);
       } catch (err) {
         const detail = err instanceof Error ? err.message : "the queue rejected the job";
         setError(`Your answer was saved. The application was not replanned yet: ${detail}`);

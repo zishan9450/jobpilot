@@ -76,6 +76,8 @@ def main() -> None:
             confirm="SUBMIT",
             headed=False,
             interactive=False,
+            # The mock form is on 127.0.0.1. The worker leaves this guard on.
+            guard=False,
         )
     finally:
         server.shutdown()

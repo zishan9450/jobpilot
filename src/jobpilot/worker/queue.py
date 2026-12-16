@@ -15,6 +15,7 @@ from jobpilot.worker.pipeline import (
     run_discover,
     run_extract,
     send_digest,
+    submit_eligible,
 )
 from jobpilot.worker.settings import WorkerSettings
 from jobpilot.worker.store import Store
@@ -71,10 +72,14 @@ def dispatch(store: Store, settings: WorkerSettings, row: dict) -> None:
             source=str(payload.get("source") or "manual"),
         )
         return
-    if kind == "replan_application":
+    if kind == "replan_application" or kind == "evaluate_application":
         application_id = str(payload.get("application_id") or "")
         outcome = replan_application(store, user_id, application_id, settings)
         log_event("queue.replan", application_id=application_id, outcome=outcome)
+        return
+    if kind == "submit_eligible":
+        outcome = submit_eligible(store, user_id, settings)
+        log_event("queue.submit_eligible", user_id=user_id, **outcome)
         return
     if kind == "digest":
         send_digest(store, user_id, settings)

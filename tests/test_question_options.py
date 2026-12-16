@@ -202,7 +202,8 @@ def test_choice_fields_map_onto_options_or_stay_blank() -> None:
     assert by_label["Gender"].value == "Prefer not to say"
     assert by_label["Are you over the age of 18?"].action == "check"
     assert by_label["I agree to the privacy policy"].action == "check"
-    assert by_label["Why this team?"].action == "queue"
+    assert by_label["Why this team?"].action == "skip"
+    assert by_label["Why this team?"].required is False
     assert match_option("2", ["0 to 4 yrs", "4 yrs to 6 yrs", "6+ yrs"]) == "0 to 4 yrs"
     assert match_option("9", ["Below 7 yrs", "7 yrs to 16 yrs", "16+ yrs"]) == "7 yrs to 16 yrs"
     assert match_option("3", ["Yes", "No"]) is None
@@ -233,13 +234,15 @@ def test_blank_labels_and_consent_prose_do_not_block_a_finished_form() -> None:
     optional = FieldPlan("#c", "I agree to the privacy policy", "checkbox", "consent", None, "human")
     required = FieldPlan("#c", "I agree to the privacy policy", "checkbox", "consent", None, "human", required=True)
     checked = FieldPlan("#c", "I agree to the privacy policy", "checkbox", "check", "Yes", "consent", required=True)
-    real = FieldPlan("#q", "Why this team?", "textarea", "queue", None, "queued")
+    real = FieldPlan("#q", "Why this team?", "textarea", "queue", None, "queued", required=True)
+    optional_text = FieldPlan("#n", "Nickname", "text", "queue", None, "queued", required=False)
     assert field_needs_answer(blank) is False
     assert field_needs_answer(prose) is False
     assert field_needs_answer(optional) is False
     assert field_needs_answer(required) is True
     assert field_needs_answer(checked) is False
     assert field_needs_answer(real) is True
+    assert field_needs_answer(optional_text) is False
 
 
 REMOTE = "If this role offers the option to work from a remote location, do you plan to work remotely?"

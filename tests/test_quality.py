@@ -401,8 +401,13 @@ def test_greenhouse_questions_flag_salary_and_fill_the_name() -> None:
     plan = plan_from_questions(
         [
             {"label": "First Name", "fields": [{"name": "first_name", "type": "input_text"}]},
-            {"label": "Expected CTC", "fields": [{"name": "ctc", "type": "input_text"}]},
-            {"label": "Gender", "fields": [{"name": "gender", "type": "multi_value_single_select", "values": []}]},
+            {"label": "Expected CTC", "required": True, "fields": [{"name": "ctc", "type": "input_text"}]},
+            {
+                "label": "Gender",
+                "required": True,
+                "fields": [{"name": "gender", "type": "multi_value_single_select", "values": []}],
+            },
+            {"label": "Nickname", "fields": [{"name": "nickname", "type": "input_text"}]},
         ],
         url="https://boards.greenhouse.io/groww/jobs/1",
         ats="greenhouse",
@@ -416,6 +421,7 @@ def test_greenhouse_questions_flag_salary_and_fill_the_name() -> None:
     assert by_label["Expected CTC"].action == "review"
     assert by_label["Expected CTC"].value is None
     assert by_label["Gender"].action == "review"
+    assert by_label["Nickname"].action == "skip"
     redacted = redact_sensitive(plan)
     assert redacted.fields[1].value is None
 

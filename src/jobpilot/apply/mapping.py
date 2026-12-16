@@ -67,6 +67,7 @@ class FieldPlan:
     question: str | None = None
     match_score: float | None = None
     required: bool = False
+    confidence: float | None = None
 
 
 @dataclass
@@ -353,21 +354,58 @@ def is_choice_kind(kind: str) -> bool:
 
 
 def field_needs_answer(field: FieldPlan) -> bool:
-    """True when this field still blocks 'all fields answered'.
+    """True when a required field still blocks submit.
 
-    Blank labels and consent prose are not questions. A required consent
-    checkbox is answered only once it is checked.
+    Optional questions never block. Blank labels and consent prose are not
+    questions. A required consent checkbox is answered only once it is checked.
     """
     label = (field.label or "").strip()
     if not label or is_option_only(label):
         return False
     if field.kind not in {"checkbox", "radio", "choice"} and _is_consent(label):
         return False
-    if field.action in {"review", "queue"}:
+    if field.action in {"skip", "check"}:
+        return False
+    if field.action in {"fill", "upload", "select"} and (field.value or "").strip():
+        return False
+    if not field.required:
+        return False
+    if field.action in {"review", "queue", "fill", "upload", "select"}:
         return True
-    if field.action == "consent" and field.required and field.kind in {"checkbox", "radio", "choice"}:
+    if field.action == "consent" and field.kind in {"checkbox", "radio", "choice"}:
         return True
     return False
+
+
+def stamp_required(fields: list[FieldPlan], controls: list[Control]) -> None:
+    """Copy the HTML required flag onto the plan. Mapping builds plans first."""
+    by_selector = {control.selector: control.required for control in controls if control.selector}
+    by_label: dict[str, bool] = {}
+    for control in controls:
+        label = (control.label or "").strip()
+        if label:
+            by_label[label] = by_label.get(label, False) or control.required
+    for item in fields:
+        if item.selector in by_selector:
+            item.required = item.required or by_selector[item.selector]
+        label = (item.label or "").strip()
+        if label in by_label:
+            item.required = item.required or by_label[label]
+
+
+def settle_optional(fields: list[FieldPlan], unknown: list[str]) -> list[str]:
+    """Optional unknowns are skipped. They are not queued and they do not block."""
+    dropped: set[str] = set()
+    for item in fields:
+        unanswered = item.action in {"queue", "review"} and not (item.value or "").strip()
+        if unanswered and not item.required:
+            item.action = "skip"
+            item.source = "optional"
+            if item.label:
+                dropped.add(item.label.strip())
+            if item.question:
+                dropped.add(item.question.strip())
+    return [item for item in unknown if item.strip() not in dropped]
 
 
 def past_employer_answer(profile: Profile, label: str) -> str | None:
@@ -767,6 +805,8 @@ def map_fields(
                 found.score,
             )
         )
+    stamp_required(fields, controls)
+    unknown = settle_optional(fields, unknown)
     return ApplyPlan(
         ats=ats,
         url=url,
