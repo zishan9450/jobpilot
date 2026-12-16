@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import hmac
 import threading
-import time
-from collections import defaultdict
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from jobpilot.apply.standing import StandingAnswers, latest_role, sensitive_json
@@ -18,8 +17,9 @@ from jobpilot.worker.queue import process_available
 from jobpilot.worker.settings import WorkerSettings, load_worker_settings
 from jobpilot.worker.store import Store, connect
 
-_secret_hits: dict[str, list[float]] = defaultdict(list)
 _jwks_clients: dict[str, object] = {}
+_SECRET_LIMIT = 8
+_SECRET_WINDOW_SECONDS = 3600
 
 
 class SecretBody(BaseModel):
@@ -44,13 +44,9 @@ class StandingBody(BaseModel):
     work_from_office_ok: str = ""
 
 
-def _limit(user_id: str, maximum: int = 8, window: float = 3600) -> None:
-    now = time.time()
-    hits = [stamp for stamp in _secret_hits[user_id] if now - stamp < window]
-    if len(hits) >= maximum:
+def _limit(store: Store, user_id: str) -> None:
+    if not store.allow_rate(user_id, "secret", maximum=_SECRET_LIMIT, window_seconds=_SECRET_WINDOW_SECONDS):
         raise HTTPException(status_code=429, detail="rate limit exceeded")
-    hits.append(now)
-    _secret_hits[user_id] = hits
 
 
 def _jwks_client(supabase_url: str):
@@ -142,12 +138,16 @@ async def _lifespan(app: FastAPI):
 app = FastAPI(title="Jobpilot worker", lifespan=_lifespan)
 
 
-@app.get("/health")
-def health() -> dict[str, bool]:
+@app.get("/health", response_model=None)
+def health() -> dict[str, object] | JSONResponse:
     settings: WorkerSettings = app.state.settings
-    with connect(settings.database_url) as conn:
-        conn.execute("select 1")
-    return {"ok": True}
+    try:
+        with connect(settings.database_url) as conn:
+            conn.execute("select 1")
+    except Exception as exc:
+        log_event("health.database", error=type(exc).__name__)
+        return JSONResponse({"ok": False, "database": "unavailable"}, status_code=503)
+    return {"ok": True, "database": "ok"}
 
 
 @app.post("/v1/run")
@@ -172,13 +172,13 @@ def read_secret(authorization: str | None = Header(default=None)) -> dict[str, s
 def write_secret(body: SecretBody, authorization: str | None = Header(default=None)) -> dict[str, str]:
     settings: WorkerSettings = app.state.settings
     user_id = _user_id(authorization, settings)
-    _limit(user_id)
     if not settings.encryption_key:
         raise HTTPException(status_code=503, detail="APP_ENCRYPTION_KEY is not set")
     ciphertext = encrypt_secret(body.api_key, settings.encryption_key)
     fingerprint = hint(body.api_key)
     with connect(settings.database_url) as conn:
         store = Store(conn)
+        _limit(store, user_id)
         store.save_user_key(user_id, ciphertext, fingerprint)
         conn.commit()
         check = decrypt_secret(store.user_key_ciphertext(user_id) or "", settings.encryption_key)
@@ -323,8 +323,9 @@ def write_standing(body: StandingBody, authorization: str | None = Header(defaul
 def delete_secret(authorization: str | None = Header(default=None)) -> dict[str, bool]:
     settings: WorkerSettings = app.state.settings
     user_id = _user_id(authorization, settings)
-    _limit(user_id)
     with connect(settings.database_url) as conn:
-        Store(conn).clear_user_key(user_id)
+        store = Store(conn)
+        _limit(store, user_id)
+        store.clear_user_key(user_id)
         conn.commit()
     return {"cleared": True}

@@ -35,7 +35,21 @@ def test_submit_audit_is_readable_and_not_writable(conn) -> None:
 
 def test_standing_answers_are_owned_by_the_user_role(conn) -> None:
     privs = _privs(conn, "standing_answers", "authenticated")
-    assert {"SELECT", "INSERT", "UPDATE", "DELETE"} <= privs
+    assert "SELECT" in privs
+    assert "DELETE" in privs
+    columns = conn.execute(
+        """
+        select column_name
+        from information_schema.column_privileges
+        where table_schema = 'public'
+          and table_name = 'standing_answers'
+          and grantee = 'authenticated'
+          and privilege_type in ('INSERT', 'UPDATE')
+        """
+    ).fetchall()
+    writable = {row["column_name"] for row in columns}
+    assert "notice_period" in writable
+    assert "sensitive_ciphertext" not in writable
 
 
 def test_future_tables_inherit_authenticated_select(conn) -> None:

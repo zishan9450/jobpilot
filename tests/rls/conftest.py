@@ -47,6 +47,8 @@ def conn(database_url: str):
     yield connection
     connection.rollback()
     connection.execute("reset role")
+    connection.execute("select set_config('jobpilot.actor', '', false)")
+    connection.execute("select set_config('jobpilot.deleting_account', '1', true)")
     connection.execute("delete from auth.users")
     connection.execute("delete from jobs")
     connection.execute("delete from work_queue")

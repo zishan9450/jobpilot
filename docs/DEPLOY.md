@@ -166,7 +166,7 @@ The worker image installs Playwright and Chromium so a dry run can read Greenhou
 
 ### After the pipeline-quality migration
 
-Apply `supabase db push` so `20251209143000_auto_submit.sql` and `20251209160000_grants_and_prepare_floor.sql` are included. The second grants `authenticated` access to the tables created after the original grant, and sets the prepare floor to 0.50. It adds standing answers, the auto-submit columns, `submit_unconfirmed`, and the immutable audit table. Set `APP_ENCRYPTION_KEY` on the worker before anyone saves CTC, work authorisation, or demographics. Leave `JOBPILOT_ALLOW_LIVE_SUBMIT` at `0` until you want real submits, then set it to `1` and turn on auto-submit or use Approve + SUBMIT. Redeploy the worker and the web app.
+Apply `supabase db push` so `20251209143000_auto_submit.sql`, `20251209160000_grants_and_prepare_floor.sql`, and `20251216180000_review_safety.sql` are included. The grants migration gives `authenticated` access to the tables created after the original grant, sets the prepare floor to 0.50, and adds standing answers, the auto-submit columns, `submit_unconfirmed`, and the audit table. The safety migration scopes queue keys per user, keeps the submit gate, and lets account deletion remove `submit_audit` while that audit stays immutable for the life of the account. Set `APP_ENCRYPTION_KEY` on the worker before anyone saves CTC, work authorisation, or demographics. Leave `JOBPILOT_ALLOW_LIVE_SUBMIT` at `0` until you want real submits, then set it to `1` and turn on auto-submit or use Approve + SUBMIT. Redeploy the worker and the web app.
 
 ### 4. Email
 
