@@ -11,7 +11,7 @@ import base64
 import re
 from typing import Any
 
-from jobpilot.answers.bank import AnswerEntry
+from jobpilot.answers.bank import AnswerEntry, match_question
 from jobpilot.apply.detect import detect_challenge
 from jobpilot.apply.mapping import (
     ApplyPlan,
@@ -175,6 +175,15 @@ def plan_from_questions(
                     source = source or "standing"
             elif value:
                 option = match_option(value, options)
+            if option is None and options:
+                # A standing or profile value that is not one of the choices must not hide
+                # the answer the person saved for this exact question.
+                found = match_question(label, answers)
+                if found is not None and found.answer.strip():
+                    bank_option = match_option(found.answer, options)
+                    if bank_option:
+                        option = bank_option
+                        source = "answer_bank"
             if option:
                 fields.append(FieldPlan(selector, label, kind, "select", option, source or "standing", label))
                 continue

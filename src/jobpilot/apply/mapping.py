@@ -439,6 +439,11 @@ def _bucket(amount: float, options: list[str]) -> str | None:
     return hits[0][2]
 
 
+def _leading_word(text: str) -> str:
+    parts = text.casefold().strip().split()
+    return parts[0].strip(".,;:!?") if parts else ""
+
+
 def _yes_no_option(answer: str, options: list[str]) -> str | None:
     folded = answer.strip().casefold()
     if folded.startswith("yes"):
@@ -450,13 +455,10 @@ def _yes_no_option(answer: str, options: list[str]) -> str | None:
     exact = [option for option in options if option.casefold().strip(" .") == target]
     if exact:
         return exact[0]
-    short = [
-        option
-        for option in options
-        if option.casefold().strip().split()[:1] == [target] and len(option.split()) <= 3
-    ]
-    if len(short) == 1:
-        return short[0]
+    # "Yes" must select "Yes, I intend to work remotely." when that is the only Yes option.
+    leading = [option for option in options if _leading_word(option) == target]
+    if len(leading) == 1:
+        return leading[0]
     return None
 
 
@@ -475,7 +477,9 @@ def match_option(answer: str, options: list[str]) -> str | None:
     if amount is not None and _range_options(options):
         return _bucket(amount, options)
     if answer.strip().casefold().startswith(("yes", "no")):
-        return _yes_no_option(answer, options)
+        picked = _yes_no_option(answer, options)
+        if picked:
+            return picked
     return _option_match(answer, options)
 
 
@@ -548,17 +552,24 @@ def _map_choice(
             source = "standing"
     elif control.options and saved:
         option = match_option(saved, control.options)
-    elif saved and control.kind in {"checkbox", "radio"} and saved.casefold().startswith("yes"):
-        fields.append(FieldPlan(control.selector, question, control.kind, "check", "Yes", source, question))
-        return
-    elif saved and control.kind in {"checkbox", "radio"} and saved.casefold().startswith("no"):
-        fields.append(FieldPlan(control.selector, question, control.kind, "skip", "No", source, question))
-        return
+    if control.options and option is None:
+        found = match_question(question, answers)
+        if found is not None and found.answer.strip():
+            bank_option = match_option(found.answer, control.options)
+            if bank_option:
+                option = bank_option
+                source = "answer_bank"
     if option:
         selector = control.option_selectors.get(option, control.selector)
         fields.append(
             FieldPlan(selector, question, control.kind, _choice_action(control.kind), option, source, question)
         )
+        return
+    if saved and control.kind in {"checkbox", "radio"} and saved.casefold().startswith("yes"):
+        fields.append(FieldPlan(control.selector, question, control.kind, "check", "Yes", source, question))
+        return
+    elif saved and control.kind in {"checkbox", "radio"} and saved.casefold().startswith("no"):
+        fields.append(FieldPlan(control.selector, question, control.kind, "skip", "No", source, question))
         return
     if control.options or not saved:
         _remember_unknown(unknown, question, control.kind)

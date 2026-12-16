@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from jobpilot.answers.bank import AnswerEntry
 from jobpilot.apply.forms import plan_from_questions
 from jobpilot.apply.mapping import field_needs_answer, is_option_only, map_fields, match_option
 from jobpilot.apply.standing import StandingAnswers, answer_for_label
@@ -239,6 +240,46 @@ def test_blank_labels_and_consent_prose_do_not_block_a_finished_form() -> None:
     assert field_needs_answer(required) is True
     assert field_needs_answer(checked) is False
     assert field_needs_answer(real) is True
+
+
+REMOTE = "If this role offers the option to work from a remote location, do you plan to work remotely?"
+REMOTE_OPTIONS = [
+    {"label": "Yes, I intend to work remotely."},
+    {"label": "No, I intend to work from an office location."},
+]
+
+
+def test_inbox_yes_no_maps_onto_the_long_remote_options() -> None:
+    question = {
+        "label": REMOTE,
+        "required": True,
+        "fields": [{"name": "remote", "type": "multi_value_single_select", "values": REMOTE_OPTIONS}],
+    }
+    yes = plan_from_questions(
+        [question],
+        url="https://boards.greenhouse.io/stripe/jobs/1",
+        ats="greenhouse",
+        profile=_profile(),
+        answers=[AnswerEntry(question=REMOTE, answer="Yes")],
+        cover="",
+        resume_path="",
+    )
+    no = plan_from_questions(
+        [question],
+        url="https://boards.greenhouse.io/stripe/jobs/1",
+        ats="greenhouse",
+        profile=_profile(),
+        answers=[AnswerEntry(question=REMOTE, answer="No")],
+        cover="",
+        resume_path="",
+        standing=StandingAnswers(work_from_office_ok="office"),
+    )
+    assert yes.fields[0].action == "select"
+    assert yes.fields[0].value == "Yes, I intend to work remotely."
+    assert yes.fields[0].source == "answer_bank"
+    assert yes.unknown_questions == []
+    assert no.fields[0].value == "No, I intend to work from an office location."
+    assert no.unknown_questions == []
 
 
 def test_named_city_relocation_is_no_when_only_another_city_is_listed() -> None:
