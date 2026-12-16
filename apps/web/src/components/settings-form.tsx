@@ -31,7 +31,9 @@ export function SettingsForm({
     auto_submit: boolean;
     auto_submit_min_score: number;
     auto_submit_strong_only: boolean;
+    auto_submit_min_label: "strong" | "partial";
     auto_submit_allow_llm_answers: boolean;
+    timezone: string;
     company_cooldown_days: number;
     ats_allowlist: Array<"greenhouse" | "ashby" | "lever">;
     pause_all: boolean;
@@ -49,8 +51,11 @@ export function SettingsForm({
   const [autoApply, setAutoApply] = useState(preferences.auto_apply);
   const [autoSubmit, setAutoSubmit] = useState(preferences.auto_submit);
   const [submitScore, setSubmitScore] = useState(preferences.auto_submit_min_score);
-  const [strongOnly, setStrongOnly] = useState(preferences.auto_submit_strong_only);
+  const [minLabel, setMinLabel] = useState<"strong" | "partial">(
+    preferences.auto_submit_strong_only ? "strong" : preferences.auto_submit_min_label,
+  );
   const [allowLlm, setAllowLlm] = useState(preferences.auto_submit_allow_llm_answers);
+  const [timezone, setTimezone] = useState(preferences.timezone || "Asia/Kolkata");
   const [prepareScore, setPrepareScore] = useState(preferences.prepare_min_score);
   const [cooldown, setCooldown] = useState(preferences.company_cooldown_days);
   const [pauseAll, setPauseAll] = useState(preferences.pause_all);
@@ -78,8 +83,10 @@ export function SettingsForm({
       auto_apply: autoApply,
       auto_submit: autoSubmit,
       auto_submit_min_score: submitScore,
-      auto_submit_strong_only: strongOnly,
+      auto_submit_strong_only: minLabel === "strong",
+      auto_submit_min_label: minLabel,
       auto_submit_allow_llm_answers: allowLlm,
+      timezone,
       company_cooldown_days: cooldown,
       ats_allowlist: allowlist,
       pause_all: pauseAll,
@@ -102,7 +109,9 @@ export function SettingsForm({
         auto_submit: parsed.data.auto_submit,
         auto_submit_min_score: parsed.data.auto_submit_min_score,
         auto_submit_strong_only: parsed.data.auto_submit_strong_only,
+        auto_submit_min_label: parsed.data.auto_submit_min_label,
         auto_submit_allow_llm_answers: parsed.data.auto_submit_allow_llm_answers,
+        timezone: parsed.data.timezone,
         company_cooldown_days: parsed.data.company_cooldown_days,
         ats_allowlist: parsed.data.ats_allowlist,
         pause_all: parsed.data.pause_all,
@@ -222,10 +231,20 @@ export function SettingsForm({
           <input type="checkbox" checked={autoSubmit} onChange={(event) => setAutoSubmit(event.target.checked)} />
           Auto-submit when every gate passes
         </label>
-        <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={strongOnly} onChange={(event) => setStrongOnly(event.target.checked)} />
-          Auto-submit only strong matches
-        </label>
+        <Label>Auto-submit matches</Label>
+        <select
+          className="mt-1 h-10 w-full rounded-md border border-input bg-card px-3 text-sm"
+          value={minLabel}
+          onChange={(event) => setMinLabel(event.target.value === "strong" ? "strong" : "partial")}
+        >
+          <option value="partial">Strong and partial</option>
+          <option value="strong">Strong only</option>
+        </select>
+        <Label>Timezone</Label>
+        <Input value={timezone} onChange={(event) => setTimezone(event.target.value)} />
+        <p className="text-sm text-muted-foreground">
+          Auto-submit is spread from 09:00 to 21:00 in this timezone. At most one application per company per day.
+        </p>
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={allowLlm} onChange={(event) => setAllowLlm(event.target.checked)} />
           Allow LLM answers on auto-submit

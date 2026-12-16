@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from jobpilot.models import ApplicationRecord, JobPosting, ScoreRecord, TailorRecord
-from jobpilot.textutil import content_hash
+from jobpilot.textutil import canonical_apply_url, content_hash
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   department TEXT,
   posted_at TEXT,
   content_hash TEXT,
+  apply_url_key TEXT,
   raw_json TEXT,
   discovered_at TEXT NOT NULL,
   UNIQUE(source, board, external_id)
@@ -104,6 +105,7 @@ CREATE TABLE IF NOT EXISTS email_events (
 CREATE INDEX IF NOT EXISTS idx_scores_final ON scores(final_score);
 CREATE INDEX IF NOT EXISTS idx_applications_status ON applications(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_hash ON jobs(content_hash);
+CREATE INDEX IF NOT EXISTS idx_jobs_apply_url ON jobs(apply_url_key);
 """
 
 
@@ -119,12 +121,24 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(jobs)")}
+        if "apply_url_key" not in columns:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN apply_url_key TEXT")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_apply_url ON jobs(apply_url_key)")
 
     def close(self) -> None:
         self.conn.close()
 
     def upsert_job(self, job: JobPosting) -> str:
         digest = content_hash(job.company, job.title, job.location)
+        url_key = canonical_apply_url(job.url)
+        if url_key:
+            other_url = self.conn.execute(
+                "SELECT id FROM jobs WHERE apply_url_key = ? AND id != ?",
+                (url_key, job.id),
+            ).fetchone()
+            if other_url is not None:
+                return "duplicate"
         other = self.conn.execute(
             "SELECT id FROM jobs WHERE content_hash = ? AND id != ?",
             (digest, job.id),
@@ -147,6 +161,7 @@ class Database:
             job.department,
             job.posted_at,
             digest,
+            url_key,
             json.dumps(job.raw, default=str),
             utc_now(),
         )
@@ -154,8 +169,8 @@ class Database:
             """
             INSERT INTO jobs (
               id, source, external_id, company, board, title, location, is_remote,
-              url, description, department, posted_at, content_hash, raw_json, discovered_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              url, description, department, posted_at, content_hash, apply_url_key, raw_json, discovered_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               title=excluded.title,
               location=excluded.location,
@@ -165,12 +180,32 @@ class Database:
               department=excluded.department,
               posted_at=excluded.posted_at,
               content_hash=excluded.content_hash,
+              apply_url_key=excluded.apply_url_key,
               raw_json=excluded.raw_json
             """,
             payload,
         )
         self.conn.commit()
         return "updated" if existing else "inserted"
+
+    def find_duplicate(self, job: JobPosting) -> JobPosting | None:
+        """The stored posting that already represents this company, title, or apply URL."""
+        url_key = canonical_apply_url(job.url)
+        if url_key:
+            row = self.conn.execute(
+                "SELECT * FROM jobs WHERE apply_url_key = ? AND id != ?",
+                (url_key, job.id),
+            ).fetchone()
+            if row is not None:
+                return _row_job(row)
+        digest = content_hash(job.company, job.title, job.location)
+        row = self.conn.execute(
+            "SELECT * FROM jobs WHERE content_hash = ? AND id != ?",
+            (digest, job.id),
+        ).fetchone()
+        if row is None:
+            return None
+        return _row_job(row)
 
     def get_job(self, job_id: str) -> JobPosting | None:
         row = self.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()

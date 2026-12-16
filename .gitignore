@@ -10,6 +10,8 @@ __pycache__/
 dist/
 build/
 data/
+!src/jobpilot/data/
+!src/jobpilot/data/boards.json
 *.sqlite
 *.sqlite3
 .coverage

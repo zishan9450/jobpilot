@@ -13,7 +13,7 @@ from psycopg.types.json import Json
 from jobpilot.models import JobPosting
 from jobpilot.profile import Profile, profile_from_mapping
 from jobpilot.score.prefilter import hash_embed
-from jobpilot.textutil import content_hash
+from jobpilot.textutil import canonical_apply_url, content_hash
 
 EMBED_DIMS = 256
 
@@ -44,6 +44,14 @@ class Store:
 
     def upsert_job(self, job: JobPosting) -> str:
         digest = content_hash(job.company, job.title, job.location)
+        url_key = canonical_apply_url(job.url)
+        if url_key:
+            other_url = self.conn.execute(
+                "select id from jobs where apply_url_key = %s and id <> %s",
+                (url_key, job.id),
+            ).fetchone()
+            if other_url is not None:
+                return "duplicate"
         other = self.conn.execute(
             "select id from jobs where content_hash = %s and id <> %s",
             (digest, job.id),
@@ -58,10 +66,10 @@ class Store:
             """
             insert into jobs (
               id, source, external_id, company, board, title, location, is_remote,
-              url, description, department, posted_at, content_hash, raw, embedding, discovered_at
+              url, description, department, posted_at, content_hash, apply_url_key, raw, embedding, discovered_at
             ) values (
               %s, %s, %s, %s, %s, %s, %s, %s,
-              %s, %s, %s, %s, %s, %s, %s::vector, clock_timestamp()
+              %s, %s, %s, %s, %s, %s, %s, %s::vector, clock_timestamp()
             )
             on conflict (id) do update set
               title = excluded.title,
@@ -72,6 +80,7 @@ class Store:
               department = excluded.department,
               posted_at = excluded.posted_at,
               content_hash = excluded.content_hash,
+              apply_url_key = excluded.apply_url_key,
               raw = excluded.raw,
               embedding = excluded.embedding
             """,
@@ -89,6 +98,7 @@ class Store:
                 job.department,
                 job.posted_at,
                 digest,
+                url_key,
                 Json({} if len(json.dumps(job.raw, default=str)) > 80000 else job.raw),
                 embedding,
             ),
@@ -98,14 +108,74 @@ class Store:
     def list_sources(self) -> list[dict[str, Any]]:
         try:
             rows = self.conn.execute(
-                "select name, kind, board, url, enabled, options from job_sources where enabled order by name"
+                """
+                select name, kind, board, url, enabled, options, http_etag, http_modified, last_fetched_at
+                from job_sources where enabled order by name
+                """
             ).fetchall()
         except psycopg.errors.UndefinedColumn:
+            self.conn.rollback()
             rows = self.conn.execute(
                 "select name, kind, board, url, enabled from job_sources where enabled order by name"
             ).fetchall()
-            return [{**row, "options": {}} for row in rows]
+            return [
+                {**row, "options": {}, "http_etag": None, "http_modified": None, "last_fetched_at": None}
+                for row in rows
+            ]
         return list(rows)
+
+    def ensure_board_sources(self) -> int:
+        """Insert curated boards. A row the operator disabled is left disabled."""
+        from jobpilot.discover.boards import load_boards, source_url
+
+        added = 0
+        for board in load_boards():
+            row = self.conn.execute(
+                """
+                insert into job_sources (name, kind, board, url, enabled)
+                values (%s, %s, %s, %s, %s)
+                on conflict (kind, board, url) do nothing
+                returning id
+                """,
+                (board.name, board.kind, board.board, source_url(board.kind, board.board), board.enabled),
+            ).fetchone()
+            if row is not None:
+                added += 1
+        return added
+
+    def mark_source_fetched(self, kind: str, board: str, *, etag: str | None, modified: str | None) -> None:
+        self.conn.execute(
+            """
+            update job_sources
+            set last_fetched_at = clock_timestamp(),
+                http_etag = coalesce(%s, http_etag),
+                http_modified = coalesce(%s, http_modified)
+            where kind = %s and board = %s
+            """,
+            (etag, modified, kind, board),
+        )
+
+    def disable_source(self, kind: str, board: str) -> None:
+        self.conn.execute(
+            "update job_sources set enabled = false where kind = %s and board = %s",
+            (kind, board),
+        )
+
+    def ingest_hints(self) -> tuple[list[str], list[str]]:
+        rows = self.conn.execute(
+            """
+            select pref.titles, pref.locations
+            from profiles p
+            join preferences pref on pref.user_id = p.user_id
+            where p.onboarding_step = 'done'
+            """
+        ).fetchall()
+        titles: list[str] = []
+        places: list[str] = []
+        for row in rows:
+            titles.extend(str(item) for item in (row["titles"] or []) if item)
+            places.extend(str(item) for item in (row["locations"] or []) if item)
+        return titles, places
 
     def load_profile(self, user_id: str) -> Profile | None:
         row = self.conn.execute(
@@ -665,7 +735,8 @@ class Store:
         ).fetchall()
         return [str(row["user_id"]) for row in rows]
 
-    def submits_today(self, user_id: str) -> int:
+    def submits_today(self, user_id: str, tz: str = "UTC") -> int:
+        zone = _zone_name(tz)
         row = self.conn.execute(
             """
             select count(*) as n from work_queue
@@ -673,22 +744,126 @@ class Store:
               and kind = 'apply'
               and payload->>'mode' = 'submit'
               and status <> 'failed'
-              and created_at >= date_trunc('day', clock_timestamp() at time zone 'utc')
+              and run_after >= (date_trunc('day', clock_timestamp() at time zone %s) at time zone %s)
+              and run_after < (date_trunc('day', clock_timestamp() at time zone %s) at time zone %s) + interval '1 day'
             """,
-            (user_id,),
+            (user_id, zone, zone, zone, zone),
         ).fetchone()
         return int(row["n"]) if row else 0
+
+    def submit_count_between(self, user_id: str, start: datetime, end: datetime) -> int:
+        row = self.conn.execute(
+            """
+            select count(*) as n from work_queue
+            where user_id = %s
+              and kind = 'apply'
+              and payload->>'mode' = 'submit'
+              and status <> 'failed'
+              and run_after >= %s
+              and run_after < %s
+            """,
+            (user_id, start, end),
+        ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def prepared_today(self, user_id: str, tz: str = "UTC") -> int:
+        zone = _zone_name(tz)
+        row = self.conn.execute(
+            """
+            select count(*) as n from applications
+            where user_id = %s
+              and source = 'pipeline'
+              and created_at >= (date_trunc('day', clock_timestamp() at time zone %s) at time zone %s)
+              and created_at < (date_trunc('day', clock_timestamp() at time zone %s) at time zone %s) + interval '1 day'
+            """,
+            (user_id, zone, zone, zone, zone),
+        ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def company_submitted_today(self, user_id: str, company: str, tz: str = "UTC") -> bool:
+        zone = _zone_name(tz)
+        row = self.conn.execute(
+            """
+            select 1
+            where exists (
+              select 1 from applications
+              where user_id = %s
+                and lower(company) = lower(%s)
+                and status in ('submitted', 'submit_unconfirmed')
+                and coalesce(submitted_at, updated_at) >= (
+                  date_trunc('day', clock_timestamp() at time zone %s) at time zone %s
+                )
+            )
+            or exists (
+              select 1 from work_queue w
+              join applications a
+                on a.user_id = w.user_id
+               and a.id::text = w.payload->>'application_id'
+              where w.user_id = %s
+                and w.kind = 'apply'
+                and w.payload->>'mode' = 'submit'
+                and w.status <> 'failed'
+                and lower(a.company) = lower(%s)
+                and w.run_after >= (date_trunc('day', clock_timestamp() at time zone %s) at time zone %s)
+                and w.run_after < (
+                  date_trunc('day', clock_timestamp() at time zone %s) at time zone %s
+                ) + interval '1 day'
+            )
+            """,
+            (user_id, company, zone, zone, user_id, company, zone, zone, zone, zone),
+        ).fetchone()
+        return row is not None
 
     def preferences_flags(self, user_id: str) -> dict[str, Any] | None:
         return self.conn.execute(
             """
             select auto_apply, auto_submit, auto_submit_min_score, daily_application_cap,
                    company_cooldown_days, ats_allowlist, pause_all, min_score,
-                   auto_submit_strong_only, auto_submit_allow_llm_answers
+                   auto_submit_strong_only, auto_submit_allow_llm_answers,
+                   auto_submit_min_label, timezone
             from preferences where user_id = %s
             """,
             (user_id,),
         ).fetchone()
+
+    def applications_for_reeval(self) -> list[dict[str, Any]]:
+        return list(
+            self.conn.execute(
+                """
+                select
+                  a.id::text as id,
+                  a.user_id::text as user_id,
+                  a.status,
+                  a.updated_at,
+                  (
+                    select count(*) from work_queue w
+                    where w.user_id = a.user_id
+                      and w.idempotency_key like 'reeval:' || a.id::text || ':%%'
+                  ) as attempts,
+                  (
+                    select max(w.updated_at) from work_queue w
+                    where w.user_id = a.user_id
+                      and w.status = 'done'
+                      and (
+                        w.idempotency_key like 'reeval:' || a.id::text || ':%%'
+                        or w.idempotency_key = 'evaluate:' || a.id::text
+                      )
+                  ) as last_evaluated,
+                  exists (
+                    select 1 from work_queue w
+                    where w.user_id = a.user_id
+                      and w.status in ('queued', 'running')
+                      and (
+                        w.idempotency_key like 'reeval:' || a.id::text || ':%%'
+                        or w.idempotency_key = 'evaluate:' || a.id::text
+                      )
+                  ) as in_flight
+                from applications a
+                where a.status in ('prepared', 'needs_you', 'approved')
+                order by a.updated_at
+                """
+            ).fetchall()
+        )
 
     def standing_row(self, user_id: str) -> dict[str, Any] | None:
         return self.conn.execute(
@@ -897,13 +1072,21 @@ class Store:
         ).fetchone()
         return row is not None
 
-    def enqueue(self, kind: str, user_id: str | None, payload: dict[str, Any], key: str) -> None:
+    def enqueue(
+        self,
+        kind: str,
+        user_id: str | None,
+        payload: dict[str, Any],
+        key: str,
+        run_after: datetime | None = None,
+    ) -> None:
         # Any existing row blocks a worker retry of the same key, including a
         # finished discover tick. People redo actions through enqueue_work.
+        when = run_after or datetime.now(timezone.utc)
         self.conn.execute(
             """
-            insert into work_queue (kind, user_id, payload, idempotency_key)
-            select %s::text, %s::uuid, %s::jsonb, %s::text
+            insert into work_queue (kind, user_id, payload, idempotency_key, run_after)
+            select %s::text, %s::uuid, %s::jsonb, %s::text, %s::timestamptz
             where not exists (
               select 1 from work_queue
               where idempotency_key = %s::text
@@ -911,7 +1094,7 @@ class Store:
             )
             on conflict do nothing
             """,
-            (kind, user_id, Json(payload), key, key, user_id),
+            (kind, user_id, Json(payload), key, when, key, user_id),
         )
 
     def claim(self, worker_id: str) -> dict[str, Any] | None:
@@ -1000,6 +1183,16 @@ class Store:
             """,
             (name,),
         )
+
+
+def _zone_name(tz: str) -> str:
+    from zoneinfo import ZoneInfo
+
+    try:
+        ZoneInfo(tz)
+    except Exception:
+        return "UTC"
+    return tz or "UTC"
 
 
 def _job(row: dict[str, Any]) -> JobPosting:

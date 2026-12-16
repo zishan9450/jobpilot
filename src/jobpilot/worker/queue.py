@@ -17,6 +17,7 @@ from jobpilot.worker.pipeline import (
     send_digest,
     submit_eligible,
 )
+from jobpilot.worker.reeval import schedule_reevaluations
 from jobpilot.worker.settings import WorkerSettings
 from jobpilot.worker.store import Store
 
@@ -37,9 +38,16 @@ def dispatch(store: Store, settings: WorkerSettings, row: dict) -> None:
     if kind == "discover":
         run_discover(store, settings, queue_id=str(row["id"]))
         if user_id is None:
+            hour = _hour()
+            day = _day()
             for ready in store.ready_users():
-                store.enqueue("refresh", ready, {}, f"refresh:{ready}:{_day()}")
-                store.enqueue("digest", ready, {}, f"digest:{ready}:{_day()}")
+                store.enqueue("refresh", ready, {}, f"refresh:{ready}:{hour}")
+                store.enqueue("digest", ready, {}, f"digest:{ready}:{day}")
+            store.enqueue("reevaluate", None, {}, f"reevaluate:{hour}")
+        return
+    if kind == "reevaluate":
+        queued = schedule_reevaluations(store)
+        log_event("queue.reevaluate", queued=queued)
         return
     if user_id is None:
         raise RuntimeError(f"{kind} requires a user")

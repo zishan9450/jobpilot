@@ -59,7 +59,13 @@ export const preferencesSchema = z.object({
   auto_submit: z.boolean().default(false),
   auto_submit_min_score: z.number().min(0).max(1).default(0.65),
   auto_submit_strong_only: z.boolean().default(false),
+  auto_submit_min_label: z.enum(["strong", "partial"]).default("partial"),
   auto_submit_allow_llm_answers: z.boolean().default(true),
+  timezone: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9_+/.-]{1,64}$/)
+    .default("Asia/Kolkata"),
   company_cooldown_days: z.number().int().min(1).max(365).default(30),
   ats_allowlist: z.array(z.enum(["greenhouse", "ashby", "lever"])).default(["greenhouse", "ashby", "lever"]),
   pause_all: z.boolean().default(false),

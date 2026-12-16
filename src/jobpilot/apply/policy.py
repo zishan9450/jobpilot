@@ -28,6 +28,8 @@ class SubmitContext:
     strong_only: bool = False
     form_gap: str = ""
     llm_block: str = ""
+    min_label: str = "partial"
+    company_today: bool = False
 
 
 def decide(ctx: SubmitContext) -> tuple[bool, str]:
@@ -58,7 +60,8 @@ def decide(ctx: SubmitContext) -> tuple[bool, str]:
         if ctx.ats not in {"greenhouse", "ashby", "lever"}:
             return False, "this ATS stays manual"
         return True, ""
-    if ctx.strong_only:
+    need_strong = ctx.strong_only or ctx.min_label == "strong"
+    if need_strong:
         if ctx.label != "strong":
             return False, f"verdict {ctx.label or 'unknown'} is not strong"
     elif ctx.label not in {"strong", "partial"}:
@@ -69,6 +72,8 @@ def decide(ctx: SubmitContext) -> tuple[bool, str]:
         return False, "this ATS is not on the allowlist"
     if ctx.submits_today >= ctx.daily_cap:
         return False, "daily application cap reached"
+    if ctx.company_today:
+        return False, "this company already has an application today"
     if ctx.company_recent:
         return False, "this company is inside the cooldown"
     return True, ""
