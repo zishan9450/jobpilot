@@ -80,7 +80,7 @@ Unchanged pipeline stages:
 
 FastAPI process:
 
-- `GET /health` checks Postgres.
+- `GET /health` checks Postgres and returns HTTP 503 with `database: unavailable` when that check fails.
 - `POST /v1/secrets` and `DELETE /v1/secrets` take a user access token, encrypt or clear an OpenAI key, and store only ciphertext.
 - `POST /v1/run` is for operators (`Authorization: Bearer $WORKER_TOKEN`) to drain one queue job.
 - A background loop claims queue rows and runs the pipeline.
@@ -106,7 +106,7 @@ Per-user tables (RLS: `user_id = auth.uid()`):
 | Table | Purpose |
 | --- | --- |
 | `profiles` | Identity, headline, onboarding step. Created by a trigger on `auth.users` |
-| `resumes` | One or more files. Storage path must start with the user's id |
+| `resumes` | One or more files. `storage_path` is `{user id}/{file name}` with no `..`, encoding, or extra segments |
 | `profile_facts` | Skills, experience, projects, education. The locked row is the fact lock |
 | `preferences` | Titles, locations, workplace, salary floor, seniority, dealbreakers, company include/exclude, daily cap, auto-apply, email opt-in |
 | `user_job_matches` | Score, reasons, dealbreakers, label. Written by the worker |
@@ -125,18 +125,19 @@ Application status values:
 
 `matched`, `prepared`, `approved`, `submitted`, `interviewing`, `offer`, `rejected`, `needs_you`, `manual`, `withdrawn`.
 
-A trigger records every status change in `application_events`. Only the worker (session setting `jobpilot.actor = worker`) can move a row to `submitted`. A user can approve, reject, withdraw, or update interview outcomes. They cannot forge a submission.
+A trigger records every status change in `application_events`. Only the worker can move a pipeline row to `submitted` or `submit_unconfirmed`. The worker sets `jobpilot.actor` for the database session: the connection is autocommit, so a transaction-local setting would not be visible on the next statement. A signed-in user cannot set that status even if they set the same variable. A user can approve a prepared packet only while `validation_ok` is still true, reject, withdraw, or update interview outcomes. Editing the cover note clears `validation_ok` in that same update and returns an approved row to `prepared`, so the new text cannot be approved on a stale check. They cannot forge a submission or change worker-owned columns (`validation_ok`, `source`, `review`, and the rest of the packet).
 
-`delete_my_account()` removes storage objects under that user's prefix and deletes `auth.users`. Foreign keys cascade through every user table. Shared `jobs` rows stay, because they are not personal data.
+`delete_my_account()` removes storage objects under that user's prefix and deletes `auth.users`. Foreign keys cascade through every user table, including `submit_audit`. The audit stays immutable until that deletion. Shared `jobs` rows stay, because they are not personal data.
 
 ## Tenancy and security
 
 - RLS is enabled on every public table. User tables use `for all` or narrower policies comparing `user_id` to `auth.uid()`. `jobs` and `job_sources` are select-only for `authenticated`. `work_queue`, `user_secrets`, and `scheduler_state` have no policies, so the Data API denies them.
 - Grants match the policies. Even a missing policy is not enough to write `jobs`: `authenticated` has no insert grant.
 - The worker connects with `DATABASE_URL` as the database owner / service connection, which bypasses RLS. That URL stays on the worker. The web uses the anon key.
+- Application page fetches, including redirects and the headless browser, stay on public http(s) addresses. Private, loopback, and link-local targets are refused. Discovery of operator-configured boards is unchanged.
 - Storage buckets `resumes` and `documents` are private. Object policies require the first folder to equal `auth.uid()`.
 - Input is checked with zod in the web app and pydantic on the worker. `enqueue_work` also checks kind, payload size, and idempotency key shape, and strips `user_id` and `html` from client payloads so a caller cannot point the worker at someone else or inject fixture HTML.
-- Rate limit: 60 enqueues per user per hour inside `enqueue_work`. The secret endpoint allows a few writes per hour per user.
+- Rate limit: 60 enqueues per user per hour inside `enqueue_work`. The secret endpoint allows 8 writes per hour per user, counted in `api_rate_limits` so every worker process shares the limit.
 - Queue claims use `FOR UPDATE SKIP LOCKED`, so two workers do not take the same row.
 - Logs are JSON on stdout. Fields named like keys, tokens, and ciphertext are dropped.
 - Passwords: the Playwright filler raises if a selector mentions `password`. Sessions, when a later phase stores them, are cookie jars keyed by host. The product never asks for an ATS password.
@@ -155,9 +156,8 @@ discover (global, shared)
         |
         v
 score (per user)
-  shortlist with pgvector cosine distance
-  local prefilter (skills, title, location, dealbreakers,
-    excluded companies, salary floor)
+  local prefilter on every unscored posting (skills, title,
+    location, dealbreakers, excluded companies, salary floor)
   LLM only if the prefilter did not reject and the user is under quota
   upsert user_job_matches
         |
@@ -186,11 +186,11 @@ apply
 
 Kinds a user may enqueue: `refresh`, `extract_resume`, `prepare_application`, `apply`, `revalidate_application`. `discover` is enqueued by the worker, not by the browser.
 
-Idempotency keys are unique. A double click returns the existing row. Failed jobs retry with backoff (about 30s, then 2 minutes) and stop after three attempts. Handlers upsert, so a retry does not duplicate a match or an application.
+Idempotency keys are unique per user among queued and running jobs. A double click returns that user's row and never another user's. A finished key can be used again, so the person can repeat an action. The web app also prefixes the key with the user id. Failed jobs retry with backoff (about 30s, then 2 minutes) and stop after three attempts. A job that dies on its last attempt is marked failed when the lock goes stale, instead of staying `running`. Handlers upsert, so a retry does not duplicate a match or an application.
 
 Auto-apply is off by default. When it is on, the worker may enqueue a live submit for a prepared, valid, supported application, up to `daily_application_cap` (1–25, default 5). The cap counts submissions and submit attempts for the current UTC day. The default approve button in the UI is a dry-run: the person sees the filled plan and nothing is sent. Live submit is a second action on that page, or the auto-apply path. Both still stop on a login wall or captcha.
 
-`JOBPILOT_ALLOW_LIVE_SUBMIT` defaults to on for an explicit approve-and-submit. Set it to `0` to force every apply into dry-run (useful in a shared demo).
+`JOBPILOT_ALLOW_LIVE_SUBMIT` defaults to off. Set it to `1` before an explicit approve-and-submit or auto-submit may press the final button. Leaving it unset forces every apply into a dry run.
 
 ## Fact lock
 
@@ -206,7 +206,7 @@ Without an API key, extraction leaves skills that literally occur in the text an
 
 ## Scaling
 
-Phase 1 is a single worker process and a single Postgres. That is enough for a private beta: discovery is global and runs once per hour, scoring is bounded (vector shortlist, then a prefilter, then a small LLM shortlist), and apply is capped per user per day.
+Phase 1 is a single worker process and a single Postgres. That is enough for a private beta: discovery is global and runs once per hour, scoring runs the cheap prefilter across the user's unscored postings and then a small LLM shortlist, and apply is capped per user per day. `shortlist_jobs` can narrow that set with pgvector, and it is not on the scoring path: the prefilter is meant to see every unscored posting.
 
 When that saturates:
 

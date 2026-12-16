@@ -138,6 +138,7 @@ def test_dry_run_packet_is_private(conn, database_url: str, tmp_path: Path) -> N
 
     result = run_apply(store, owner, application_id, settings, mode="dry-run", html=html)
     conn.commit()
+    conn.execute("select set_config('jobpilot.actor', '', false)")
     assert result["mode"] == "dry-run"
     assert result["status"] == "needs_you"
     saved = store.get_application(owner, application_id)

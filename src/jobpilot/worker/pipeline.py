@@ -47,6 +47,8 @@ from jobpilot.worker.crypto import EncryptionError, decrypt_secret
 from jobpilot.worker.extract import extract_facts, text_from_pdf
 from jobpilot.worker.log import log_event
 from jobpilot.worker.notify import build_notifier
+from jobpilot.worker.paths import quote_storage_path, safe_resume_path
+from jobpilot.worker.safehttp import UnsafeURL, is_public_http_url, public_get
 from jobpilot.worker.settings import WorkerSettings
 from jobpilot.worker.store import Store
 
@@ -245,6 +247,8 @@ def score_user(
         rescore = store.preferences_newer_than_scores(user_id)
     embedding = hash_embed(profile_text(profile))
     store.save_profile_embedding(user_id, embedding)
+    # shortlist_jobs stays unused: the prefilter has to see every unscored posting,
+    # and a vector neighborhood would drop keyword matches.
     jobs = store.jobs_for_scoring(user_id, rescore=rescore)
     provider, source = provider_for(store, user_id, settings)
     scored = 0
@@ -296,17 +300,12 @@ def _fetch_html(url: str, settings: WorkerSettings) -> str:
     if not url:
         return ""
     try:
-        response = httpx.get(
-            url,
-            timeout=20,
-            follow_redirects=True,
-            headers={"User-Agent": settings.user_agent},
-        )
-        if response.status_code >= 400:
-            return ""
-        return response.text
-    except httpx.HTTPError:
+        response = public_get(url, timeout=20, headers={"User-Agent": settings.user_agent})
+    except (httpx.HTTPError, UnsafeURL):
         return ""
+    if response.status_code >= 400:
+        return ""
+    return response.text
 
 
 def load_standing(store: Store, user_id: str, settings: WorkerSettings) -> StandingAnswers | None:
@@ -348,7 +347,7 @@ def _attach_render(
 ) -> Any:
     """Open the real application URL for a screenshot, and for fields when the API had none."""
     target = application_url(job.source, job.url)
-    if not target:
+    if not target or not is_public_http_url(target):
         return plan
     try:
         rendered, shot, challenge = render_page(target)
@@ -572,13 +571,8 @@ def _posting_open(url: str, settings: WorkerSettings) -> bool:
     if not url:
         return False
     try:
-        response = httpx.get(
-            url,
-            timeout=20,
-            follow_redirects=True,
-            headers={"User-Agent": settings.user_agent},
-        )
-    except httpx.HTTPError:
+        response = public_get(url, timeout=20, headers={"User-Agent": settings.user_agent})
+    except (httpx.HTTPError, UnsafeURL):
         return False
     return job_still_open(response.status_code, response.text)
 
@@ -777,6 +771,9 @@ def run_apply(
             confirm = None
     execution = execute_plan(plan, MemoryFiller(), mode=wanted, confirm=confirm)
     live_ok = wanted == "submit" and (detection.supported or plan.supported) and not detection.challenge
+    if live_ok and not is_public_http_url(url):
+        live_ok = False
+        hold_reason = hold_reason or "application URL is not a public address"
     if live_ok and not any(field_needs_answer(field) for field in plan.fields):
         try:
             from jobpilot.apply.browser import run_browser
@@ -1061,10 +1058,11 @@ def refresh_user(
     return {"scored": int(scored.get("scored", 0)), "prepared": prepared}
 
 
-def download_resume(settings: WorkerSettings, storage_path: str) -> bytes:
+def download_resume(settings: WorkerSettings, user_id: str, storage_path: str) -> bytes:
     if not settings.supabase_url or not settings.service_role_key:
         raise RuntimeError("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required to read resumes")
-    url = settings.supabase_url.rstrip("/") + "/storage/v1/object/resumes/" + storage_path
+    path = quote_storage_path(safe_resume_path(user_id, storage_path))
+    url = settings.supabase_url.rstrip("/") + "/storage/v1/object/resumes/" + path
     response = httpx.get(
         url,
         headers={"Authorization": f"Bearer {settings.service_role_key}"},
@@ -1088,7 +1086,7 @@ def run_extract(
     if row is None:
         raise RuntimeError("resume not found for this user")
     if resume_text is None:
-        data = pdf_bytes if pdf_bytes is not None else download_resume(settings, row["storage_path"])
+        data = pdf_bytes if pdf_bytes is not None else download_resume(settings, user_id, row["storage_path"])
         resume_text = text_from_pdf(data)
     store.mark_resume_text(resume_id, resume_text)
     provider, source = provider_for(store, user_id, settings)

@@ -26,6 +26,7 @@ from jobpilot.apply.mapping import (
 )
 from jobpilot.apply.standing import StandingAnswers, is_sensitive_label
 from jobpilot.profile import Profile
+from jobpilot.worker.safehttp import install_public_route
 
 _INJECTION = re.compile(
     r"(?i)(ignore (all |any |the )?(previous|prior|above) instructions|"
@@ -230,6 +231,7 @@ def render_page(url: str, *, timeout_ms: int = 25000) -> tuple[str, bytes | None
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page()
+            install_public_route(page)
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             try:
                 page.wait_for_selector("input, textarea, select", timeout=8000)

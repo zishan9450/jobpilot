@@ -18,10 +18,17 @@ from jobpilot.textutil import content_hash
 EMBED_DIMS = 256
 
 
+def mark_worker(conn: psycopg.Connection) -> None:
+    """Session-scoped. A transaction-local flag dies before the next autocommit statement."""
+    conn.execute("select set_config('jobpilot.actor', 'worker', false)")
+
+
 def connect(database_url: str) -> psycopg.Connection:
     # Autocommit so a queue item does not hold one transaction open across HTTP calls.
     # clock_timestamp() is statement time, so timings stay honest across HTTP calls.
-    return psycopg.connect(database_url, row_factory=dict_row, autocommit=True)
+    conn = psycopg.connect(database_url, row_factory=dict_row, autocommit=True)
+    mark_worker(conn)
+    return conn
 
 
 def vector_literal(values: list[float]) -> str:
@@ -33,7 +40,7 @@ class Store:
         self.conn = conn
 
     def actor(self) -> None:
-        self.conn.execute("select set_config('jobpilot.actor', 'worker', true)")
+        mark_worker(self.conn)
 
     def upsert_job(self, job: JobPosting) -> str:
         digest = content_hash(job.company, job.title, job.location)
@@ -175,7 +182,12 @@ class Store:
         )
 
     def jobs_for_scoring(self, user_id: str, *, rescore: bool) -> list[JobPosting]:
-        """Every stored posting. The cheap prefilter runs on this full set."""
+        """Every stored posting the user has not scored yet, or all of them on a rescore.
+
+        shortlist_jobs is intentionally not used here. The prefilter is a keyword
+        pass over that full set; a vector neighborhood would drop matches it would
+        have kept.
+        """
         if rescore:
             rows = self.conn.execute("select * from jobs").fetchall()
         else:
@@ -792,17 +804,65 @@ class Store:
             ).fetchall()
         )
 
+    def allow_rate(self, user_id: str, kind: str, *, maximum: int, window_seconds: int) -> bool:
+        """Record one hit when the caller is still under the limit."""
+        self.conn.execute(
+            """
+            delete from api_rate_limits
+            where user_id = %s::uuid
+              and kind = %s
+              and created_at < clock_timestamp() - make_interval(secs => %s)
+            """,
+            (user_id, kind, window_seconds),
+        )
+        row = self.conn.execute(
+            """
+            insert into api_rate_limits (user_id, kind)
+            select %s::uuid, %s
+            where (
+              select count(*) from api_rate_limits
+              where user_id = %s::uuid
+                and kind = %s
+                and created_at > clock_timestamp() - make_interval(secs => %s)
+            ) < %s
+            returning id
+            """,
+            (user_id, kind, user_id, kind, window_seconds, maximum),
+        ).fetchone()
+        return row is not None
+
     def enqueue(self, kind: str, user_id: str | None, payload: dict[str, Any], key: str) -> None:
+        # Any existing row blocks a worker retry of the same key, including a
+        # finished discover tick. People redo actions through enqueue_work.
         self.conn.execute(
             """
             insert into work_queue (kind, user_id, payload, idempotency_key)
-            values (%s, %s, %s, %s)
-            on conflict (idempotency_key) do nothing
+            select %s, %s, %s, %s
+            where not exists (
+              select 1 from work_queue
+              where idempotency_key = %s
+                and user_id is not distinct from %s
+            )
+            on conflict do nothing
             """,
-            (kind, user_id, Json(payload), key),
+            (kind, user_id, Json(payload), key, key, user_id),
         )
 
     def claim(self, worker_id: str) -> dict[str, Any] | None:
+        # A crash on the last attempt leaves the row running, and the old
+        # reclaim required attempts < max_attempts, so it never ran.
+        self.conn.execute(
+            """
+            update work_queue
+            set status = 'failed',
+                last_error = 'worker stopped during the last attempt',
+                locked_at = null,
+                updated_at = clock_timestamp()
+            where status = 'running'
+              and locked_at < clock_timestamp() - interval '45 minutes'
+              and attempts >= max_attempts
+            """
+        )
         self.conn.execute(
             """
             update work_queue

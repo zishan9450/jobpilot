@@ -22,7 +22,7 @@ export async function createClient() {
         try {
           cookiesToSet.forEach(({ name, value, options }) => cookieStore.set(name, value, options));
         } catch {
-          // Server Components cannot set cookies. The middleware refreshes the session.
+          // Server Components cannot set cookies. The proxy refreshes the session.
         }
       },
     },

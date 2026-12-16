@@ -22,6 +22,7 @@ def _user(conn, email: str) -> str:
 
 
 def _as(conn, user_id: str) -> None:
+    conn.execute("select set_config('jobpilot.actor', '', false)")
     conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (user_id,))
     conn.execute(
         "select set_config('request.jwt.claims', %s, true)",
@@ -86,15 +87,14 @@ def test_user_cannot_write_the_shared_catalog_or_forge_submission(conn) -> None:
             )
     conn.rollback()
 
-    with conn.transaction():
-        _as(conn, user_id)
-        conn.execute(
-            """
-            insert into applications (user_id, company, title, status, source)
-            values (%s, 'Example Co', 'Data Engineer', 'prepared', 'pipeline')
-            """,
-            (user_id,),
-        )
+    conn.execute(
+        """
+        insert into applications (user_id, company, title, status, source)
+        values (%s, 'Example Co', 'Data Engineer', 'prepared', 'pipeline')
+        """,
+        (user_id,),
+    )
+    conn.commit()
     with pytest.raises(psycopg.errors.RaiseException):
         with conn.transaction():
             _as(conn, user_id)

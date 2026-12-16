@@ -21,6 +21,7 @@ from jobpilot.apply.runner import (
 )
 from jobpilot.config import Settings
 from jobpilot.profile import Profile
+from jobpilot.worker.safehttp import install_public_route
 
 
 class PlaywrightFiller:
@@ -127,6 +128,7 @@ def run_browser(
             if html_path is not None:
                 page.goto(html_path.resolve().as_uri())
             else:
+                install_public_route(page)
                 page.goto(url, wait_until="domcontentloaded")
             challenge = detect_challenge(page.content())
             if challenge and not use_headed and interactive:
