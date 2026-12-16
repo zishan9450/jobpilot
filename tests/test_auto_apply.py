@@ -5,12 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from tests.test_submit import _ctx
-
 from jobpilot.apply.forms import missing_core_fields, resolve_form_url
 from jobpilot.apply.mapping import ApplyPlan, FieldPlan, map_fields
 from jobpilot.apply.open_ended import blocks_llm, fill_open_ended, is_open_ended, llm_submit_block
-from jobpilot.apply.policy import decide
+from jobpilot.apply.policy import SubmitContext, decide
 from jobpilot.models import JobPosting
 from jobpilot.profile import Bullet, Person, Preferences, Profile, Role, load_profile
 from jobpilot.tailor.pdf import markdown_to_pdf, uploadable_resume
@@ -19,6 +17,31 @@ from jobpilot.worker.settings import platform_token_cap
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"
+
+
+def _ctx(**overrides: object) -> SubmitContext:
+    base = dict(
+        source="auto",
+        policy_on=True,
+        pause_all=False,
+        global_live=True,
+        label="strong",
+        score=0.82,
+        min_score=0.70,
+        unanswered=0,
+        challenge=None,
+        prompt_injection=False,
+        validation_ok=True,
+        submits_today=0,
+        daily_cap=5,
+        company_recent=False,
+        ats="greenhouse",
+        allowlist=("greenhouse", "ashby", "lever"),
+        job_open=True,
+        already_submitted=False,
+    )
+    base.update(overrides)
+    return SubmitContext(**base)  # type: ignore[arg-type]
 
 
 def _profile() -> Profile:
