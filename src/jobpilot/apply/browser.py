@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 from jobpilot.answers.bank import AnswerEntry
 from jobpilot.apply.detect import detect_challenge
 from jobpilot.apply.forms import resolve_form_url
+from jobpilot.apply.mapping import FieldPlan, field_needs_answer
 from jobpilot.apply.runner import (
     ApplyExecution,
     ApplyPlan,
@@ -89,6 +90,7 @@ def run_browser(
     resume_path: str,
     settings: Settings,
     standing: object | None = None,
+    company: str | None = None,
     mode: str,
     confirm: str | None,
     headed: bool = False,
@@ -115,6 +117,7 @@ def run_browser(
         cover=cover,
         resume_path=resume_path,
         standing=standing,
+        company=company,
     )
 
     with sync_playwright() as playwright:
@@ -184,6 +187,7 @@ def run_browser(
                 cover=cover,
                 resume_path=resume_path,
                 standing=standing,
+                company=company,
             )
             if live.human_challenge or not live.supported:
                 context.close()
@@ -191,7 +195,39 @@ def run_browser(
                 status = "needs_human" if live.human_challenge else "manual"
                 return live, ApplyExecution(False, status, live.human_challenge or live.manual_reason, [])
             filler = PlaywrightFiller(page)
-            execution = execute_plan(live, filler, mode=mode, confirm=confirm)
+            seen_selectors = {field.selector for field in live.fields if field.selector}
+            seen_labels = {(field.label or "").strip() for field in live.fields if (field.label or "").strip()}
+
+            def reveal() -> list[FieldPlan]:
+                # The prior answers are already on the page. Read it again so a
+                # follow-up that just became visible can be filled before submit.
+                again = build_plan(
+                    page.content(),
+                    url=url,
+                    profile=profile,
+                    answers=answers,
+                    cover=cover,
+                    resume_path=resume_path,
+                    standing=standing,
+                    company=company,
+                )
+                fresh: list[FieldPlan] = []
+                for field in again.fields:
+                    label = (field.label or "").strip()
+                    if field.selector and field.selector in seen_selectors:
+                        continue
+                    if label and label in seen_labels:
+                        continue
+                    if field.action in {"skip", "blank"} and not field_needs_answer(field):
+                        continue
+                    if field.selector:
+                        seen_selectors.add(field.selector)
+                    if label:
+                        seen_labels.add(label)
+                    fresh.append(field)
+                return fresh
+
+            execution = execute_plan(live, filler, mode=mode, confirm=confirm, reveal=reveal)
             execution.confirmation_html = filler.confirmation_html
             execution.screenshot = filler.screenshot
             state.parent.mkdir(parents=True, exist_ok=True)

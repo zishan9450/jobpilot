@@ -54,6 +54,7 @@ class Control:
     required: bool
     options: list[str] = field(default_factory=list)
     option_selectors: dict[str, str] = field(default_factory=dict)
+    multi: bool = False
 
 
 @dataclass
@@ -68,6 +69,11 @@ class FieldPlan:
     match_score: float | None = None
     required: bool = False
     confidence: float | None = None
+    options: list[str] = field(default_factory=list)
+    option_selectors: dict[str, str] = field(default_factory=dict)
+    multi: bool = False
+    context: str | None = None
+    conditional: bool = False
 
 
 @dataclass
@@ -187,6 +193,28 @@ def _option_caption(element: Tag) -> str:
     return ""
 
 
+def _is_hidden(element: Tag) -> bool:
+    """A conditional follow-up that the live form has not revealed."""
+    current: Tag | None = element
+    while isinstance(current, Tag):
+        if current.has_attr("hidden") or str(current.get("aria-hidden") or "").casefold() == "true":
+            return True
+        style = str(current.get("style") or "").casefold().replace(" ", "")
+        if "display:none" in style or "visibility:hidden" in style:
+            return True
+        classes = current.get("class") or []
+        if isinstance(classes, str):
+            classes = classes.split()
+        folded = {str(item).casefold() for item in classes}
+        if "hidden" in folded or "d-none" in folded:
+            return True
+        if current.name in {"body", "html", "form"}:
+            break
+        parent = current.parent
+        current = parent if isinstance(parent, Tag) else None
+    return False
+
+
 def extract_controls(html: str) -> tuple[list[Control], str]:
     soup = BeautifulSoup(html, "html.parser")
     controls: list[Control] = []
@@ -196,6 +224,8 @@ def extract_controls(html: str) -> tuple[list[Control], str]:
             continue
         kind = _kind(element)
         if kind in {"hidden", "submit", "button", "image", "reset", "password"}:
+            continue
+        if _is_hidden(element):
             continue
         selector = selector_for(element)
         required = element.has_attr("required") or element.get("aria-required") == "true"
@@ -210,9 +240,12 @@ def extract_controls(html: str) -> tuple[list[Control], str]:
                     control = Control(selector, question, "choice", required, [], {})
                     grouped[key] = control
                     controls.append(control)
+                control.required = control.required or required
                 if caption not in control.options:
                     control.options.append(caption)
                     control.option_selectors[caption] = selector
+                if kind == "checkbox" and len(control.options) > 1:
+                    control.multi = True
                 continue
         label = _label_text(soup, element)
         options: list[str] = []
@@ -307,6 +340,8 @@ _OPTION_TOKENS = frozenset(
         "naukri",
         "prefer not to disclose",
         "not applicable",
+        "none of the above",
+        "none of these",
         "instahyre",
         "glassdoor",
         "iim jobs",
@@ -533,6 +568,7 @@ def resolve_answer(
     profile: Profile,
     standing: StandingAnswers | None,
     answers: list[AnswerEntry],
+    company: str | None = None,
 ) -> tuple[str, str] | None:
     """The same answer the DOM mapper and the Greenhouse question API both use."""
     employer = past_employer_answer(profile, label)
@@ -546,7 +582,7 @@ def resolve_answer(
         value = _profile_value(profile, key, "")
         if value:
             return value, "profile"
-    found = match_question(label, answers)
+    found = match_question(label, answers, company=company)
     if found is not None and found.answer.strip():
         return found.answer, "answer_bank"
     return None
@@ -558,6 +594,15 @@ def _choice_action(kind: str) -> str:
     return "select"
 
 
+def _annotate_choice(plan: FieldPlan, control: Control) -> FieldPlan:
+    if control.options:
+        plan.options = list(control.options)
+    if control.option_selectors:
+        plan.option_selectors = dict(control.option_selectors)
+    plan.multi = control.multi
+    return plan
+
+
 def _map_choice(
     control: Control,
     profile: Profile,
@@ -565,7 +610,10 @@ def _map_choice(
     standing: StandingAnswers | None,
     fields: list[FieldPlan],
     unknown: list[str],
+    company: str | None = None,
 ) -> None:
+    from jobpilot.apply.questions import encode_choices, match_many
+
     question = control.label.strip()
     if not question or is_option_only(question):
         fields.append(FieldPlan(control.selector, question, control.kind, "skip", None, "option"))
@@ -573,14 +621,56 @@ def _map_choice(
     if _is_consent(question):
         if control.required:
             fields.append(
-                FieldPlan(control.selector, question, control.kind, "check", "Yes", "consent", question, required=True)
+                _annotate_choice(
+                    FieldPlan(
+                        control.selector, question, control.kind, "check", "Yes", "consent", question, required=True
+                    ),
+                    control,
+                )
             )
         else:
-            fields.append(FieldPlan(control.selector, question, control.kind, "consent", None, "human", question))
+            fields.append(
+                _annotate_choice(
+                    FieldPlan(control.selector, question, control.kind, "consent", None, "human", question),
+                    control,
+                )
+            )
         return
-    resolved = resolve_answer(question, profile, standing, answers)
+    resolved = resolve_answer(question, profile, standing, answers, company)
     saved = resolved[0] if resolved else ""
     source = resolved[1] if resolved else "standing"
+    if control.multi and control.options:
+        picked = match_many(saved, control.options) if saved else []
+        if not picked:
+            found = match_question(question, answers, company=company)
+            if found is not None and found.answer.strip():
+                picked = match_many(found.answer, control.options)
+                if picked:
+                    source = "answer_bank"
+        if picked:
+            fields.append(
+                _annotate_choice(
+                    FieldPlan(
+                        control.selector,
+                        question,
+                        control.kind,
+                        "check",
+                        encode_choices(picked),
+                        source,
+                        question,
+                    ),
+                    control,
+                )
+            )
+            return
+        _remember_unknown(unknown, question, control.kind)
+        fields.append(
+            _annotate_choice(
+                FieldPlan(control.selector, question, control.kind, "review", None, "needs you", question),
+                control,
+            )
+        )
+        return
     option: str | None = None
     if control.options and _DEMO_LABEL.search(question):
         specific = saved if saved and "prefer not" not in saved.casefold() else ""
@@ -591,7 +681,7 @@ def _map_choice(
     elif control.options and saved:
         option = match_option(saved, control.options)
     if control.options and option is None:
-        found = match_question(question, answers)
+        found = match_question(question, answers, company=company)
         if found is not None and found.answer.strip():
             bank_option = match_option(found.answer, control.options)
             if bank_option:
@@ -600,20 +690,58 @@ def _map_choice(
     if option:
         selector = control.option_selectors.get(option, control.selector)
         fields.append(
-            FieldPlan(selector, question, control.kind, _choice_action(control.kind), option, source, question)
+            _annotate_choice(
+                FieldPlan(selector, question, control.kind, _choice_action(control.kind), option, source, question),
+                control,
+            )
         )
         return
     if saved and control.kind in {"checkbox", "radio"} and saved.casefold().startswith("yes"):
-        fields.append(FieldPlan(control.selector, question, control.kind, "check", "Yes", source, question))
+        fields.append(
+            _annotate_choice(
+                FieldPlan(control.selector, question, control.kind, "check", "Yes", source, question),
+                control,
+            )
+        )
         return
     elif saved and control.kind in {"checkbox", "radio"} and saved.casefold().startswith("no"):
-        fields.append(FieldPlan(control.selector, question, control.kind, "skip", "No", source, question))
+        fields.append(
+            _annotate_choice(
+                FieldPlan(control.selector, question, control.kind, "skip", "No", source, question),
+                control,
+            )
+        )
         return
     if control.options or not saved:
         _remember_unknown(unknown, question, control.kind)
-        fields.append(FieldPlan(control.selector, question, control.kind, "review", None, "needs you", question))
+        fields.append(
+            _annotate_choice(
+                FieldPlan(control.selector, question, control.kind, "review", None, "needs you", question),
+                control,
+            )
+        )
         return
-    fields.append(FieldPlan(control.selector, question, control.kind, "fill", saved, source, question))
+    fields.append(
+        _annotate_choice(
+            FieldPlan(control.selector, question, control.kind, "fill", saved, source, question),
+            control,
+        )
+    )
+
+
+def _copy_control_options(fields: list[FieldPlan], controls: list[Control]) -> None:
+    by_label = {(control.label or "").strip(): control for control in controls if (control.label or "").strip()}
+    for item in fields:
+        if item.options:
+            continue
+        control = by_label.get((item.label or "").strip())
+        if control is None or not control.options:
+            continue
+        item.options = list(control.options)
+        if control.option_selectors and not item.option_selectors:
+            item.option_selectors = dict(control.option_selectors)
+        if control.multi:
+            item.multi = True
 
 
 def map_fields(
@@ -629,6 +757,7 @@ def map_fields(
     cover: str,
     resume_path: str,
     standing: StandingAnswers | None = None,
+    company: str | None = None,
 ) -> ApplyPlan:
     controls, submit_selector = extract_controls(html)
     if not supported:
@@ -657,11 +786,11 @@ def map_fields(
             fields.append(FieldPlan(control.selector, "", control.kind, "skip", None, "blank"))
             continue
         if control.kind in {"checkbox", "radio", "choice"}:
-            _map_choice(control, profile, answers, standing, fields, unknown)
+            _map_choice(control, profile, answers, standing, fields, unknown, company)
             continue
         if is_sensitive_label(control.label):
             saved = answer_for_label(standing, control.label, profile)
-            bank = match_question(control.label.strip() or control.selector, answers)
+            bank = match_question(control.label.strip() or control.selector, answers, company=company)
             source = "standing"
             if not saved and bank is not None:
                 saved = bank.answer
@@ -721,7 +850,7 @@ def map_fields(
             continue
 
         question = control.label.strip() or control.selector
-        found = match_question(question, answers)
+        found = match_question(question, answers, company=company)
         employer = past_employer_answer(profile, question)
         if employer:
             if control.options:
@@ -805,7 +934,11 @@ def map_fields(
                 found.score,
             )
         )
+    _copy_control_options(fields, controls)
     stamp_required(fields, controls)
+    from jobpilot.apply.questions import settle_conditionals
+
+    unknown = settle_conditionals(fields, unknown)
     unknown = settle_optional(fields, unknown)
     return ApplyPlan(
         ats=ats,
