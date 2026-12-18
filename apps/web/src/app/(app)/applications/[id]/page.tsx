@@ -3,24 +3,28 @@ import { notFound } from "next/navigation";
 import { ApplicationReview } from "@/components/application-review";
 import { Badge } from "@/components/ui/badge";
 import { STATUS_LABEL } from "@/lib/statuses";
-import { requireUser } from "@/lib/supabase/server";
+import { withUser } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
 export default async function ApplicationPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const { supabase } = await requireUser();
-  const { data } = await supabase
-    .from("applications")
-    .select("id, status, company, title, url, ats, notes, resume_md, cover_note, validation_ok, violations, used_fallback, review, apply_result")
-    .eq("id", id)
-    .maybeSingle();
+  const { result } = await withUser((supabase) =>
+    Promise.all([
+      supabase
+        .from("applications")
+        .select("id, status, company, title, url, ats, notes, resume_md, cover_note, validation_ok, violations, used_fallback, review, apply_result")
+        .eq("id", id)
+        .maybeSingle(),
+      supabase
+        .from("application_events")
+        .select("id, from_status, to_status, actor, created_at")
+        .eq("application_id", id)
+        .order("created_at", { ascending: false }),
+    ]),
+  );
+  const [{ data }, { data: events }] = result;
   if (!data) notFound();
-  const { data: events } = await supabase
-    .from("application_events")
-    .select("id, from_status, to_status, actor, created_at")
-    .eq("application_id", id)
-    .order("created_at", { ascending: false });
   return (
     <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
       <div>

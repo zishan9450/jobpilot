@@ -252,6 +252,8 @@ export function OnboardingWizard({
       if (saved.error) throw new Error(saved.error.message);
       const stepped = await supabase.from("profiles").update({ onboarding_step: "done" }).eq("user_id", userId);
       if (stepped.error) throw new Error(stepped.error.message);
+      const seeded = await supabase.rpc("ensure_default_copilot");
+      if (seeded.error) throw new Error(seeded.error.message);
       await enqueueWork("refresh", { rescore: true }, minuteKey("refresh", userId));
       router.push("/copilots");
       router.refresh();

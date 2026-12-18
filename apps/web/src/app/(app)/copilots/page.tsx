@@ -2,25 +2,21 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { CopilotList, type CopilotCard } from "@/components/copilot-list";
 import { draftFromRow } from "@/lib/copilots";
-import { requireUser } from "@/lib/supabase/server";
+import { withUser } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
 export default async function CopilotsPage() {
-  const { supabase, user } = await requireUser();
-  const { data: profile } = await supabase.from("profiles").select("onboarding_step").single();
+  const { user, result } = await withUser((client) =>
+    Promise.all([
+      client.from("profiles").select("onboarding_step").single(),
+      client.from("copilots").select("*").order("created_at", { ascending: false }),
+      client.from("user_job_matches").select("copilot_id, label").not("copilot_id", "is", null),
+      client.from("applications").select("copilot_id, status").not("copilot_id", "is", null),
+    ]),
+  );
+  const [{ data: profile }, { data: rows }, { data: matches }, { data: applications }] = result;
   if (!profile || profile.onboarding_step !== "done") redirect("/onboarding");
-  await supabase.rpc("ensure_default_copilot");
-  const { data: rows } = await supabase.from("copilots").select("*").order("created_at", { ascending: false });
-  const ids = (rows ?? []).map((row) => row.id as string);
-  const [{ data: matches }, { data: applications }] = await Promise.all([
-    ids.length
-      ? supabase.from("user_job_matches").select("copilot_id, label").in("copilot_id", ids)
-      : Promise.resolve({ data: [] as { copilot_id: string; label: string }[] }),
-    ids.length
-      ? supabase.from("applications").select("copilot_id, status").in("copilot_id", ids)
-      : Promise.resolve({ data: [] as { copilot_id: string; status: string }[] }),
-  ]);
   const cards: CopilotCard[] = (rows ?? []).map((row) => {
     const draft = draftFromRow(row);
     const id = String(row.id);

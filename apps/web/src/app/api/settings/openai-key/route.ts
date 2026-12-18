@@ -14,6 +14,24 @@ function workerUrl() {
   return process.env.WORKER_URL?.replace(/\/$/, "") ?? "";
 }
 
+export async function GET() {
+  const access = await token();
+  if (!access) return NextResponse.json({ error: "Sign in required" }, { status: 401 });
+  if (!workerUrl()) return NextResponse.json({ hint: null });
+  try {
+    const response = await fetch(`${workerUrl()}/v1/secrets`, {
+      headers: { Authorization: `Bearer ${access}` },
+      cache: "no-store",
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!response.ok) return NextResponse.json({ hint: null });
+    const body = (await response.json()) as { hint?: string | null };
+    return NextResponse.json({ hint: body.hint ?? null });
+  } catch {
+    return NextResponse.json({ hint: null });
+  }
+}
+
 export async function POST(request: Request) {
   const access = await token();
   if (!access) return NextResponse.json({ error: "Sign in required" }, { status: 401 });

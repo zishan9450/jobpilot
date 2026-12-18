@@ -1,5 +1,12 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import { isSpeculativePrefetch } from "@/lib/supabase/session";
+
+function loginRedirect(request: NextRequest) {
+  const redirectUrl = request.nextUrl.clone();
+  redirectUrl.pathname = "/login";
+  return NextResponse.redirect(redirectUrl);
+}
 
 export async function updateSession(request: NextRequest) {
   let response = NextResponse.next({ request });
@@ -22,19 +29,33 @@ export async function updateSession(request: NextRequest) {
 
   const path = request.nextUrl.pathname;
   const isPublic = path === "/" || path.startsWith("/login") || path.startsWith("/auth");
+  const speculative = isSpeculativePrefetch({
+    routerPrefetch: request.headers.get("next-router-prefetch"),
+    purpose: request.headers.get("purpose"),
+    secPurpose: request.headers.get("sec-purpose"),
+    middlewarePrefetch: request.headers.get("x-middleware-prefetch"),
+  });
+  // Prefetch runs beside the current page. Skip the auth round trip so it
+  // cannot stall the click that follows; that navigation refreshes the session.
+  if (speculative) return response;
+
   try {
-    const { data } = await supabase.auth.getUser();
-    if (!data.user && !isPublic) {
-      const redirectUrl = request.nextUrl.clone();
-      redirectUrl.pathname = "/login";
-      return NextResponse.redirect(redirectUrl);
+    // getSession reads the cookie and refreshes it inside the 90s expiry margin.
+    // A fresh access token does not need a round trip to the auth server.
+    // Pages still call getUser(), which is the authorization check.
+    const { data } = await supabase.auth.getSession();
+    const session = data.session;
+    if (!session?.access_token) {
+      if (!isPublic) return loginRedirect(request);
+      return response;
     }
+    const expiresAt = session.expires_at ?? 0;
+    const fresh = expiresAt * 1000 - Date.now() > 90_000;
+    if (fresh) return response;
+    const { data: verified } = await supabase.auth.getUser();
+    if (!verified.user && !isPublic) return loginRedirect(request);
   } catch {
-    if (!isPublic) {
-      const redirectUrl = request.nextUrl.clone();
-      redirectUrl.pathname = "/login";
-      return NextResponse.redirect(redirectUrl);
-    }
+    if (!isPublic) return loginRedirect(request);
   }
   return response;
 }

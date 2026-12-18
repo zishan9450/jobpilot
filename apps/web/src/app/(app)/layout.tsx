@@ -1,10 +1,10 @@
 import type { ReactNode } from "react";
 import { AppShell } from "@/components/app-shell";
-import { requireUser, supabaseConfigured } from "@/lib/supabase/server";
+import { supabaseConfigured } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
-export default async function AuthenticatedLayout({ children }: { children: ReactNode }) {
+export default function AuthenticatedLayout({ children }: { children: ReactNode }) {
   if (!supabaseConfigured()) {
     return (
       <div className="mx-auto max-w-lg px-6 py-20">
@@ -15,6 +15,5 @@ export default async function AuthenticatedLayout({ children }: { children: Reac
       </div>
     );
   }
-  const { user } = await requireUser();
-  return <AppShell email={user.email ?? ""}>{children}</AppShell>;
+  return <AppShell>{children}</AppShell>;
 }

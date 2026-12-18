@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -14,7 +14,6 @@ export function SettingsForm({
   userId,
   preferences,
   notifyEmail,
-  hint,
 }: {
   userId: string;
   preferences: {
@@ -41,7 +40,6 @@ export function SettingsForm({
     prepare_min_score: number;
   };
   notifyEmail: boolean;
-  hint: string | null;
 }) {
   const router = useRouter();
   const [cap, setCap] = useState(preferences.daily_application_cap);
@@ -63,10 +61,29 @@ export function SettingsForm({
   const [notify, setNotify] = useState(notifyEmail);
   const [titles, setTitles] = useState(preferences.titles.join(", "));
   const [apiKey, setApiKey] = useState("");
-  const [keyHint, setKeyHint] = useState(hint);
+  const [keyHint, setKeyHint] = useState<string | null>(null);
+  const [hintReady, setHintReady] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const response = await fetch("/api/settings/openai-key", { signal: controller.signal });
+        if (!response.ok) return;
+        const body = (await response.json()) as { hint?: string | null };
+        setKeyHint(body.hint ?? null);
+      } catch {
+        if (controller.signal.aborted) return;
+        setKeyHint(null);
+      } finally {
+        if (!controller.signal.aborted) setHintReady(true);
+      }
+    })();
+    return () => controller.abort();
+  }, []);
 
   async function savePreferences() {
     setError(null);
@@ -283,7 +300,7 @@ export function SettingsForm({
       <section className="space-y-3">
         <h2 className="font-bold tracking-tight text-2xl">OpenAI key</h2>
         <p className="text-sm text-muted-foreground">
-          Optional. Stored encrypted. Leave it empty to use the platform key and the monthly quota. Current hint: {keyHint ?? "none"}.
+          Optional. Stored encrypted. Leave it empty to use the platform key and the monthly quota. Current hint: {hintReady ? (keyHint ?? "none") : "…"}.
         </p>
         <Input type="password" autoComplete="off" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder="sk-…" />
         <div className="flex gap-2">

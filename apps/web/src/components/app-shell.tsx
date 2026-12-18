@@ -1,7 +1,7 @@
 "use client";
 
 import { Bot, CircleHelp, Files, Settings, UserRound } from "lucide-react";
-import Link from "next/link";
+import Link, { useLinkStatus } from "next/link";
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
 
@@ -12,41 +12,79 @@ const LINKS = [
   { href: "/profile", label: "Profile", icon: UserRound },
 ] as const;
 
-export function AppShell({ children }: { email?: string; children: ReactNode }) {
+function PendingLink({
+  href,
+  label,
+  className,
+  children,
+}: {
+  href: string;
+  label: string;
+  className: string;
+  children: ReactNode;
+}) {
+  const pathname = usePathname();
+  const active = pathname === href || pathname.startsWith(`${href}/`);
+  return (
+    <Link href={href} aria-label={label} aria-current={active ? "page" : undefined} className={className}>
+      <PendingBody active={active}>{children}</PendingBody>
+    </Link>
+  );
+}
+
+function PendingBody({ active, children }: { active: boolean; children: ReactNode }) {
+  const { pending } = useLinkStatus();
+  return (
+    <span
+      aria-busy={pending}
+      className={`inline-flex items-center gap-2 ${pending && !active ? "text-[#2338A0]" : ""} ${pending ? "opacity-80" : ""}`}
+    >
+      {children}
+      {pending ? <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#E53935]" aria-hidden /> : null}
+    </span>
+  );
+}
+
+export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   return (
     <div className="min-h-screen bg-[#F3F5FC] text-[#111827]">
       <header className="sticky top-0 z-20 border-b border-[#E5E7EB] bg-white/95 backdrop-blur">
         <div className="mx-auto flex h-16 max-w-6xl items-center px-4">
-          <Link href="/copilots" className="text-sm font-extrabold tracking-[0.16em]">
+          <PendingLink href="/copilots" label="JobPilot home" className="text-sm font-extrabold tracking-[0.16em]">
             JOBPILOT
-          </Link>
+          </PendingLink>
           <nav className="mx-auto hidden items-center gap-1 md:flex">
             {LINKS.map(({ href, label, icon: Icon }) => {
               const active = pathname === href || pathname.startsWith(`${href}/`);
               return (
-                <Link
+                <PendingLink
                   key={href}
                   href={href}
+                  label={label}
                   className={`inline-flex items-center gap-2 rounded-full px-3 py-2 text-sm font-medium ${
                     active ? "bg-[#EEF1FB] text-[#2338A0]" : "text-[#4B5563] hover:text-[#111827]"
                   }`}
                 >
                   <Icon className="h-4 w-4" />
                   {label}
-                </Link>
+                </PendingLink>
               );
             })}
           </nav>
-          <Link href="/profile" aria-label="Settings" className="ml-auto rounded-full p-2 text-[#4B5563] hover:bg-[#F3F5FC] md:ml-0">
+          <PendingLink
+            href="/profile"
+            label="Settings"
+            className="ml-auto rounded-full p-2 text-[#4B5563] hover:bg-[#F3F5FC] md:ml-0"
+          >
             <Settings className="h-5 w-5" />
-          </Link>
+          </PendingLink>
         </div>
         <nav className="flex gap-1 overflow-x-auto border-t border-[#E5E7EB] px-3 py-2 md:hidden">
           {LINKS.map(({ href, label }) => (
-            <Link key={href} href={href} className="rounded-full px-3 py-1 text-sm text-[#4B5563]">
+            <PendingLink key={href} href={href} label={label} className="rounded-full px-3 py-1 text-sm text-[#4B5563]">
               {label}
-            </Link>
+            </PendingLink>
           ))}
         </nav>
       </header>

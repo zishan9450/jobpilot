@@ -4,7 +4,7 @@ import { RunPipeline } from "@/components/run-pipeline";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { STATUS_LABEL } from "@/lib/statuses";
-import { requireUser } from "@/lib/supabase/server";
+import { withUser } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
@@ -14,35 +14,30 @@ export default async function DashboardPage({
   searchParams?: Promise<{ tab?: string }>;
 }) {
   const tab = (await searchParams)?.tab ?? "overview";
-  const { supabase, user } = await requireUser();
-  const { data: profile } = await supabase.from("profiles").select("onboarding_step, full_name").single();
-  if (!profile || profile.onboarding_step !== "done") redirect("/onboarding");
-  const { data: applications } = await supabase.from("applications").select("status");
   const period = new Date().toISOString().slice(0, 7);
-  const { data: usage } = await supabase
-    .from("usage_monthly")
-    .select("tokens_in, llm_calls, byo_tokens_in, byo_llm_calls")
-    .eq("period", period)
-    .maybeSingle();
-  const { data: quota } = await supabase.from("quota_limits").select("monthly_token_cap, monthly_llm_call_cap").maybeSingle();
-  const { data: notifications } = await supabase
-    .from("notifications")
-    .select("id, kind, payload, created_at, read_at")
-    .order("created_at", { ascending: false })
-    .limit(5);
+  const { user, result } = await withUser((supabase) =>
+    Promise.all([
+      supabase.from("profiles").select("onboarding_step, full_name").single(),
+      supabase.from("applications").select("status"),
+      supabase
+        .from("usage_monthly")
+        .select("tokens_in, llm_calls, byo_tokens_in, byo_llm_calls")
+        .eq("period", period)
+        .maybeSingle(),
+      supabase.from("quota_limits").select("monthly_token_cap, monthly_llm_call_cap").maybeSingle(),
+      supabase.from("notifications").select("id, kind, payload, created_at, read_at").order("created_at", { ascending: false }).limit(5),
+      tab === "submitted"
+        ? supabase.from("submit_audit").select("id, company, title, confirmation, outcome, submitted_at").order("submitted_at", { ascending: false }).limit(30)
+        : Promise.resolve({ data: [] as { id: string; company: string; title: string; confirmation: string | null; outcome: string; submitted_at: string }[] }),
+    ]),
+  );
+  const [{ data: profile }, { data: applications }, { data: usage }, { data: quota }, { data: notifications }, { data: submitted }] = result;
+  if (!profile || profile.onboarding_step !== "done") redirect("/onboarding");
   const counts = new Map<string, number>();
   for (const row of applications ?? []) {
     counts.set(row.status, (counts.get(row.status) ?? 0) + 1);
   }
   const prepared = counts.get("prepared") ?? 0;
-  const { data: submitted } =
-    tab === "submitted"
-      ? await supabase
-          .from("submit_audit")
-          .select("id, company, title, confirmation, outcome, submitted_at")
-          .order("submitted_at", { ascending: false })
-          .limit(30)
-      : { data: [] };
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
