@@ -2,7 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { MatchActions } from "@/components/match-actions";
 import { Badge } from "@/components/ui/badge";
-import { requireUser } from "@/lib/supabase/server";
+import { withUser } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
@@ -17,15 +17,19 @@ type MatchRow = {
 };
 
 export default async function MatchesPage() {
-  const { supabase } = await requireUser();
-  const { data: profile } = await supabase.from("profiles").select("onboarding_step").single();
+  const { result } = await withUser((supabase) =>
+    Promise.all([
+      supabase.from("profiles").select("onboarding_step").single(),
+      supabase
+        .from("user_job_matches")
+        .select("job_id, final_score, label, reasons, dealbreakers, status, jobs(title, company, location, url)")
+        .eq("status", "matched")
+        .order("final_score", { ascending: false })
+        .limit(50),
+    ]),
+  );
+  const [{ data: profile }, { data }] = result;
   if (profile?.onboarding_step !== "done") redirect("/onboarding");
-  const { data } = await supabase
-    .from("user_job_matches")
-    .select("job_id, final_score, label, reasons, dealbreakers, status, jobs(title, company, location, url)")
-    .eq("status", "matched")
-    .order("final_score", { ascending: false })
-    .limit(50);
   const rows = (data ?? []) as unknown as MatchRow[];
   return (
     <div>

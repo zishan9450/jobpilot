@@ -1,12 +1,14 @@
 import { createServerClient } from "@supabase/ssr";
+import type { User } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
+import { cache } from "react";
 
 export function supabaseConfigured() {
   return Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
 }
 
-export async function createClient() {
+export const createClient = cache(async () => {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   if (!url || !key) {
@@ -27,11 +29,29 @@ export async function createClient() {
       },
     },
   });
+});
+
+type ServerClient = Awaited<ReturnType<typeof createClient>>;
+
+const readUser = cache(async () => {
+  const supabase = await createClient();
+  const auth = await supabase.auth.getUser();
+  return auth;
+});
+
+function userOrRedirect(auth: Awaited<ReturnType<typeof readUser>>): User {
+  if (auth.error || !auth.data.user) redirect("/login");
+  return auth.data.user;
 }
 
-export async function requireUser() {
+export const requireUser = cache(async () => {
   const supabase = await createClient();
-  const { data, error } = await supabase.auth.getUser();
-  if (error || !data.user) redirect("/login");
-  return { supabase, user: data.user };
+  const user = userOrRedirect(await readUser());
+  return { supabase, user };
+});
+
+/** Run table reads after the auth check. Callers pass Promise.all for independent queries. */
+export async function withUser<T>(load: (supabase: ServerClient) => Promise<T>) {
+  const { supabase, user } = await requireUser();
+  return { supabase, user, result: await load(supabase) };
 }

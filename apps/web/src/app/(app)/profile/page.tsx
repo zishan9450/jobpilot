@@ -1,39 +1,23 @@
 import Link from "next/link";
 import { SettingsForm } from "@/components/settings-form";
-import { requireUser } from "@/lib/supabase/server";
+import { withUser } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
 export default async function ProfilePage() {
-  const { supabase, user } = await requireUser();
-  const { data: profile } = await supabase.from("profiles").select("notify_email, full_name, email, phone, location, headline").single();
-  const { data: preferences } = await supabase
-    .from("preferences")
-    .select(
-      "titles, locations, remote, salary_floor, salary_currency, seniority, dealbreakers, exclude_companies, daily_application_cap, auto_apply, auto_submit, auto_submit_min_score, auto_submit_strong_only, auto_submit_min_label, auto_submit_allow_llm_answers, timezone, company_cooldown_days, ats_allowlist, pause_all, min_score, prepare_min_score",
-    )
-    .single();
-  const { data: resumes } = await supabase
-    .from("resumes")
-    .select("id, filename, is_primary, created_at")
-    .order("created_at", { ascending: false });
-  let hint: string | null = null;
-  const worker = process.env.WORKER_URL;
-  if (worker) {
-    const { data: session } = await supabase.auth.getSession();
-    const token = session.session?.access_token;
-    if (token) {
-      try {
-        const response = await fetch(`${worker}/v1/secrets`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
-        if (response.ok) {
-          const body = (await response.json()) as { hint?: string | null };
-          hint = body.hint ?? null;
-        }
-      } catch {
-        hint = null;
-      }
-    }
-  }
+  const { user, result } = await withUser((supabase) =>
+    Promise.all([
+      supabase.from("profiles").select("notify_email, full_name, email, phone, location, headline").single(),
+      supabase
+        .from("preferences")
+        .select(
+          "titles, locations, remote, salary_floor, salary_currency, seniority, dealbreakers, exclude_companies, daily_application_cap, auto_apply, auto_submit, auto_submit_min_score, auto_submit_strong_only, auto_submit_min_label, auto_submit_allow_llm_answers, timezone, company_cooldown_days, ats_allowlist, pause_all, min_score, prepare_min_score",
+        )
+        .single(),
+      supabase.from("resumes").select("id, filename, is_primary, created_at").order("created_at", { ascending: false }),
+    ]),
+  );
+  const [{ data: profile }, { data: preferences }, { data: resumes }] = result;
   return (
     <div className="mx-auto max-w-2xl space-y-6">
       <div>
@@ -70,7 +54,6 @@ export default async function ProfilePage() {
         <SettingsForm
           userId={user.id}
           notifyEmail={profile?.notify_email ?? true}
-          hint={hint}
           preferences={{
             titles: preferences?.titles ?? [],
             locations: preferences?.locations ?? [],

@@ -3,22 +3,26 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { ActivateCopilot } from "@/components/activate-copilot";
 import { JOB_TYPES, draftFromRow, jobTypeOf, previewMatches, type PreviewJob } from "@/lib/copilots";
-import { requireUser } from "@/lib/supabase/server";
+import { withUser } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
 export default async function CopilotPreviewPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const { supabase } = await requireUser();
-  const { data: profile } = await supabase.from("profiles").select("onboarding_step").single();
+  const { result } = await withUser((supabase) =>
+    Promise.all([
+      supabase.from("profiles").select("onboarding_step").single(),
+      supabase.from("copilots").select("*").eq("id", id).maybeSingle(),
+      supabase
+        .from("jobs")
+        .select("id, title, company, location, is_remote, description, department, discovered_at, url")
+        .order("discovered_at", { ascending: false })
+        .limit(300),
+    ]),
+  );
+  const [{ data: profile }, { data: row }, { data: jobs }] = result;
   if (!profile || profile.onboarding_step !== "done") redirect("/onboarding");
-  const { data: row } = await supabase.from("copilots").select("*").eq("id", id).maybeSingle();
   if (!row) notFound();
-  const { data: jobs } = await supabase
-    .from("jobs")
-    .select("id, title, company, location, is_remote, description, department, discovered_at, url")
-    .order("discovered_at", { ascending: false })
-    .limit(300);
   const draft = draftFromRow(row);
   const preview = previewMatches((jobs ?? []) as PreviewJob[], draft);
 

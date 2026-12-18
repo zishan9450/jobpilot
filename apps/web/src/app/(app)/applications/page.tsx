@@ -1,18 +1,22 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { ApplicationList, type ApplicationCard } from "@/components/application-list";
-import { requireUser } from "@/lib/supabase/server";
+import { withUser } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
 export default async function ApplicationsPage() {
-  const { supabase } = await requireUser();
-  const { data: profile } = await supabase.from("profiles").select("onboarding_step").single();
+  const { result } = await withUser((supabase) =>
+    Promise.all([
+      supabase.from("profiles").select("onboarding_step").single(),
+      supabase
+        .from("applications")
+        .select("id, company, title, url, status, notes, review, copilot_id, copilots(name)")
+        .order("updated_at", { ascending: false }),
+    ]),
+  );
+  const [{ data: profile }, { data }] = result;
   if (!profile || profile.onboarding_step !== "done") redirect("/onboarding");
-  const { data } = await supabase
-    .from("applications")
-    .select("id, company, title, url, status, notes, review, copilot_id, copilots(name)")
-    .order("updated_at", { ascending: false });
   const cards: ApplicationCard[] = (data ?? []).map((row) => {
     const review = (row.review ?? {}) as { hold_reason?: string };
     const joined = row.copilots as { name?: string } | { name?: string }[] | null;

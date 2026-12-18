@@ -1,22 +1,21 @@
 import { OnboardingWizard } from "@/components/onboarding-wizard";
-import { requireUser } from "@/lib/supabase/server";
+import { withUser } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
 export default async function OnboardingPage() {
-  const { supabase, user } = await requireUser();
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("full_name, phone, location, headline, onboarding_step")
-    .eq("user_id", user.id)
-    .single();
-  const { data: facts } = await supabase
-    .from("profile_facts")
-    .select("id, skills, experience, projects, education, extraction_status, source_text")
-    .eq("user_id", user.id)
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+  const { user, result } = await withUser((supabase) =>
+    Promise.all([
+      supabase.from("profiles").select("full_name, phone, location, headline, onboarding_step").single(),
+      supabase
+        .from("profile_facts")
+        .select("id, skills, experience, projects, education, extraction_status, source_text")
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ]),
+  );
+  const [{ data: profile }, { data: facts }] = result;
   return (
     <OnboardingWizard
       userId={user.id}
