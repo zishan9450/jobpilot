@@ -11,6 +11,7 @@ from jobpilot.answers.bank import AnswerEntry, import_answers, resolve_question
 from jobpilot.apply.detect import detect_ats
 from jobpilot.apply.forms import redact_sensitive
 from jobpilot.apply.mapping import ApplyPlan, FieldPlan, field_needs_answer, map_fields
+from jobpilot.apply.questions import decode_choices, fields_in_fill_order
 from jobpilot.config import Settings
 from jobpilot.db import Database, utc_now
 from jobpilot.models import ApplicationRecord, JobPosting
@@ -93,12 +94,48 @@ def submit_allowed(mode: str, confirm: str | None, plan: ApplyPlan) -> tuple[boo
     return True, None
 
 
+def _checked_selectors(item: FieldPlan) -> list[str]:
+    """One selector per checked box. A single checkbox uses its own selector."""
+    labels = decode_choices(item.value or "") if item.multi else None
+    if not labels:
+        if item.value and item.option_selectors.get(item.value):
+            return [item.option_selectors[item.value]]
+        return [item.selector] if item.selector else []
+    selectors: list[str] = []
+    for label in labels:
+        selector = item.option_selectors.get(label) or ""
+        if selector:
+            selectors.append(selector)
+    return selectors
+
+
+def _apply_fields(filler: FormFiller, fields: list[FieldPlan], *, consent: bool) -> None:
+    for item in fields_in_fill_order(fields):
+        if item.action == "fill" and item.value:
+            filler.fill(item.selector, item.value)
+        elif item.action == "upload" and item.value:
+            filler.upload(item.selector, item.value)
+        elif item.action == "select" and item.value:
+            labels = decode_choices(item.value) if item.multi else None
+            if labels:
+                for label in labels:
+                    filler.select(item.selector, label)
+            else:
+                filler.select(item.selector, item.value)
+        elif item.action == "check":
+            for selector in _checked_selectors(item):
+                filler.check(selector)
+        elif item.action == "consent" and consent and item.selector:
+            filler.check(item.selector)
+
+
 def execute_plan(
     plan: ApplyPlan,
     filler: FormFiller,
     *,
     mode: str,
     confirm: str | None,
+    reveal: object | None = None,
 ) -> ApplyExecution:
     if not plan.supported:
         return ApplyExecution(False, "manual", plan.manual_reason, [])
@@ -106,17 +143,23 @@ def execute_plan(
         return ApplyExecution(False, "needs_human", plan.human_challenge, [])
 
     allowed, reason = submit_allowed(mode, confirm, plan)
-    for item in plan.fields:
-        if item.action == "fill" and item.value:
-            filler.fill(item.selector, item.value)
-        elif item.action == "upload" and item.value:
-            filler.upload(item.selector, item.value)
-        elif item.action == "select" and item.value:
-            filler.select(item.selector, item.value)
-        elif item.action == "check" and item.selector:
-            filler.check(item.selector)
-        elif item.action == "consent" and allowed:
-            filler.check(item.selector)
+    _apply_fields(filler, plan.fields, consent=allowed)
+    # Selecting an earlier answer can reveal a follow-up. Fill that after the
+    # fields that were on the page at the start, and do not submit while it
+    # is still required and blank.
+    if callable(reveal):
+        extra = reveal()
+        if isinstance(extra, list):
+            revealed = [item for item in extra if isinstance(item, FieldPlan)]
+            plan.fields.extend(revealed)
+            _apply_fields(filler, revealed, consent=allowed)
+            for item in revealed:
+                if field_needs_answer(item):
+                    allowed = False
+                    reason = reason or "a required field has no saved answer"
+                    label = (item.question or item.label or "").strip()
+                    if label and label not in plan.unknown_questions:
+                        plan.unknown_questions.append(label)
 
     if allowed and plan.submit_selector:
         filler.submit(plan.submit_selector)
@@ -185,6 +228,7 @@ def build_plan(
     cover: str,
     resume_path: str,
     standing: object | None = None,
+    company: str | None = None,
 ) -> ApplyPlan:
     detection = detect_ats(url, html)
     return map_fields(
@@ -199,6 +243,7 @@ def build_plan(
         cover=cover,
         resume_path=resume_path,
         standing=standing,  # type: ignore[arg-type]
+        company=company,
     )
 
 
@@ -214,6 +259,7 @@ def apply_html(
     confirm: str | None = None,
     filler: MemoryFiller | None = None,
     standing: object | None = None,
+    company: str | None = None,
 ) -> tuple[ApplyPlan, ApplyExecution]:
     plan = redact_sensitive(
         build_plan(
@@ -224,6 +270,7 @@ def apply_html(
             cover=cover,
             resume_path=resume_path,
             standing=standing,
+            company=company,
         )
     )
     execution = execute_plan(plan, filler or MemoryFiller(), mode=mode, confirm=confirm)

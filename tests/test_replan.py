@@ -145,6 +145,13 @@ class _Store:
         self.still_pending = still_pending
 
     def queue_question(
-        self, user_id: str, job_id: str, application_id: str, question: str, normalized: str
+        self,
+        user_id: str,
+        job_id: str,
+        application_id: str,
+        question: str,
+        normalized: str,
+        detail: dict | None = None,
     ) -> None:
         self.queued.append(question)
+        self.detail = detail

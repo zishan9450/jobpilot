@@ -56,6 +56,28 @@ class Match:
     score: float
 
 
+def _choose_exact(entries: list[AnswerEntry], company: str | None) -> AnswerEntry | None:
+    """One saved row when several share the question text. Same answer, or this company."""
+    from jobpilot.apply.questions import entry_company
+
+    if not entries:
+        return None
+    if len(entries) == 1:
+        return entries[0]
+    pool = entries
+    if company:
+        wanted = normalize_question(company)
+        scoped = [entry for entry in entries if normalize_question(entry_company(entry.tags) or "") == wanted]
+        if len(scoped) == 1:
+            return scoped[0]
+        if scoped:
+            pool = scoped
+    answers = {entry.answer.strip() for entry in pool}
+    if len(answers) == 1:
+        return pool[0]
+    return None
+
+
 def _conflict(left: str, right: str) -> bool:
     left_marks = set(tokens(left)) & DIFFERENTIATORS
     right_marks = set(tokens(right)) & DIFFERENTIATORS
@@ -68,18 +90,29 @@ def match_question(
     *,
     threshold: float = 88,
     margin: float = 8,
+    company: str | None = None,
 ) -> Match | None:
+    from jobpilot.apply.questions import answers_compatible, entry_company
+
     normalized = normalize_question(question)
     if not normalized:
         return None
-    exact = [entry for entry in entries if entry.normalized == normalized]
-    if len(exact) == 1:
-        return Match(exact[0].question, exact[0].answer, 100.0)
+    usable = [
+        entry
+        for entry in entries
+        if answers_compatible(question, company, entry.question, entry_company(entry.tags))
+    ]
+    exact = [entry for entry in usable if entry.normalized == normalized]
+    chosen = _choose_exact(exact, company)
+    if chosen is not None:
+        return Match(chosen.question, chosen.answer, 100.0)
+    if exact:
+        return None
     if len(normalized) < 12:
         return None
 
     scored: list[tuple[float, AnswerEntry]] = []
-    for entry in entries:
+    for entry in usable:
         if _conflict(normalized, entry.normalized):
             continue
         score = max(

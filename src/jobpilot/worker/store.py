@@ -421,18 +421,35 @@ class Store:
         ).fetchall()
         return [(row["question"], row["answer"], list(row["tags"] or [])) for row in rows]
 
-    def queue_question(self, user_id: str, job_id: str, application_id: str, question: str, normalized: str) -> None:
+    def queue_question(
+        self,
+        user_id: str,
+        job_id: str,
+        application_id: str,
+        question: str,
+        normalized: str,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
         from jobpilot.apply.mapping import is_option_only
 
         if is_option_only(question):
             return
+        # A question that is still unknown must come back, even if an earlier
+        # answer was stored against this job. Conflict updates refresh the
+        # options and follow-up context the inbox renders.
         self.conn.execute(
             """
-            insert into pending_questions (user_id, application_id, job_id, question, normalized, status)
-            values (%s, %s, %s, %s, %s, 'pending')
-            on conflict (user_id, job_id, normalized) do nothing
+            insert into pending_questions (
+              user_id, application_id, job_id, question, normalized, status, detail
+            )
+            values (%s, %s, %s, %s, %s, 'pending', %s)
+            on conflict (user_id, job_id, normalized) do update set
+              question = excluded.question,
+              application_id = excluded.application_id,
+              detail = excluded.detail,
+              status = 'pending'
             """,
-            (user_id, application_id, job_id, question, normalized),
+            (user_id, application_id, job_id, question, normalized, Json(detail or {})),
         )
 
     def save_application(
@@ -1043,14 +1060,21 @@ class Store:
 
     def resolve_pending(self, user_id: str, application_id: str, still_pending: set[str]) -> None:
         """Mark pending questions answered when the new plan no longer asks them."""
+        from jobpilot.textutil import normalize_question
+
         rows = self.conn.execute(
             """
-            select id, normalized from pending_questions
+            select id, normalized, question from pending_questions
             where user_id = %s and application_id = %s and status = 'pending'
             """,
             (user_id, application_id),
         ).fetchall()
-        finished = [row["id"] for row in rows if row["normalized"] not in still_pending]
+        finished = []
+        for row in rows:
+            keys = {str(row["normalized"] or ""), normalize_question(str(row["question"] or ""))}
+            keys.discard("")
+            if keys.isdisjoint(still_pending):
+                finished.append(row["id"])
         if not finished:
             return
         self.conn.execute(
@@ -1060,6 +1084,22 @@ class Store:
             """,
             (user_id, finished),
         )
+
+    def open_questions(self, user_id: str) -> list[dict[str, Any]]:
+        """Pending questions plus the company they belong to, for answer fan-out."""
+        rows = self.conn.execute(
+            """
+            select q.application_id::text as application_id,
+                   q.question,
+                   q.normalized,
+                   coalesce(q.detail->>'company', a.company, '') as company
+            from pending_questions q
+            left join applications a on a.id = q.application_id and a.user_id = q.user_id
+            where q.user_id = %s and q.status = 'pending'
+            """,
+            (user_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def pending_count(self, user_id: str, application_id: str) -> int:
         row = self.conn.execute(

@@ -25,6 +25,7 @@ from jobpilot.apply.mapping import (
     resolve_answer,
     settle_optional,
 )
+from jobpilot.apply.questions import encode_choices, is_multi_kind, match_many, settle_conditionals
 from jobpilot.apply.standing import StandingAnswers, is_sensitive_label
 from jobpilot.profile import Profile
 from jobpilot.worker.safehttp import install_public_route
@@ -63,6 +64,12 @@ def redact_sensitive(plan: ApplyPlan) -> ApplyPlan:
                     None,
                     "needs you",
                     question=field.label,
+                    required=field.required,
+                    options=list(field.options),
+                    option_selectors=dict(field.option_selectors),
+                    multi=field.multi,
+                    context=field.context,
+                    conditional=field.conditional,
                 )
             )
             continue
@@ -119,10 +126,11 @@ def plan_from_questions(
     ats: str,
     profile: Profile,
     answers: list[AnswerEntry],
-        cover: str,
-        resume_path: str,
-        cover_path: str = "",
-        standing: StandingAnswers | None = None,
+    cover: str,
+    resume_path: str,
+    cover_path: str = "",
+    standing: StandingAnswers | None = None,
+    company: str | None = None,
 ) -> ApplyPlan:
     """Map a public question payload (Greenhouse-style) onto a dry-run plan."""
     fields: list[FieldPlan] = []
@@ -143,6 +151,7 @@ def plan_from_questions(
         options = [item for item in options if item]
         selector = name
         required = bool(question.get("required"))
+        multi = is_multi_kind(kind)
 
         def push(field: FieldPlan, choice_options: list[str] = options) -> None:
             field.required = required
@@ -173,10 +182,48 @@ def plan_from_questions(
             push(FieldPlan(selector, label, kind, "upload" if "file" in kind else "fill", path, "profile"))
             continue
         profile_value = _profile_value(profile, key, cover) if key else ""
-        resolved = resolve_answer(label, profile, standing, answers)
+        resolved = resolve_answer(label, profile, standing, answers, company)
         value = profile_value or (resolved[0] if resolved else "")
         source = "profile" if profile_value else (resolved[1] if resolved else "")
         if is_choice_kind(kind):
+            if multi and options:
+                picked = match_many(value, options) if value else []
+                if not picked:
+                    found = match_question(label, answers, company=company)
+                    if found is not None and found.answer.strip():
+                        picked = match_many(found.answer, options)
+                        if picked:
+                            source = "answer_bank"
+                if picked:
+                    push(
+                        FieldPlan(
+                            selector,
+                            label,
+                            kind,
+                            "check",
+                            encode_choices(picked),
+                            source or "answer_bank",
+                            label,
+                            options=list(options),
+                            multi=True,
+                        )
+                    )
+                    continue
+                unknown.append(label)
+                push(
+                    FieldPlan(
+                        selector,
+                        label,
+                        kind,
+                        "review",
+                        None,
+                        "needs you",
+                        label,
+                        options=list(options),
+                        multi=True,
+                    )
+                )
+                continue
             option = None
             if re.search(r"(?i)\b(gender|race|ethnic|veteran|disability|demographic)\b", label):
                 specific = value if value and "prefer not" not in value.casefold() else ""
@@ -189,20 +236,42 @@ def plan_from_questions(
             if option is None and options:
                 # A standing or profile value that is not one of the choices must not hide
                 # the answer the person saved for this exact question.
-                found = match_question(label, answers)
+                found = match_question(label, answers, company=company)
                 if found is not None and found.answer.strip():
                     bank_option = match_option(found.answer, options)
                     if bank_option:
                         option = bank_option
                         source = "answer_bank"
             if option:
-                push(FieldPlan(selector, label, kind, "select", option, source or "standing", label))
+                push(
+                    FieldPlan(
+                        selector,
+                        label,
+                        kind,
+                        "select",
+                        option,
+                        source or "standing",
+                        label,
+                        options=list(options),
+                    )
+                )
                 continue
             if value and not options:
                 push(FieldPlan(selector, label, kind, "fill", value, source or "standing", label))
                 continue
             unknown.append(label)
-            push(FieldPlan(selector, label, kind, "review", None, "needs you", label))
+            push(
+                FieldPlan(
+                    selector,
+                    label,
+                    kind,
+                    "review",
+                    None,
+                    "needs you",
+                    label,
+                    options=list(options),
+                )
+            )
             continue
         if value:
             push(FieldPlan(selector, label, kind, "fill", value, source or "profile", label))
@@ -212,6 +281,7 @@ def plan_from_questions(
         source_name = "needs you" if action == "review" else "queued"
         push(FieldPlan(selector, label, kind, action, None, source_name, label))
     fields = dedupe_fields(fields)
+    unknown = settle_conditionals(fields, unknown)
     unknown = settle_optional(fields, unknown)
     return ApplyPlan(
         ats=ats,

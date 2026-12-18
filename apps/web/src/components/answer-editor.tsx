@@ -7,15 +7,8 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { enqueueEvaluations } from "@/lib/enqueue";
 import { createClient } from "@/lib/supabase/client";
+import { normalizeQuestion } from "@/lib/questions";
 import { answerSchema } from "@/lib/validation";
-
-function normalize(question: string) {
-  return question
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
 
 export function AnswerEditor({
   userId,
@@ -41,7 +34,7 @@ export function AnswerEditor({
       {
         user_id: userId,
         question: parsed.data.question,
-        normalized: normalize(parsed.data.question),
+        normalized: normalizeQuestion(parsed.data.question),
         answer: parsed.data.answer,
       },
       { onConflict: "user_id,normalized" },

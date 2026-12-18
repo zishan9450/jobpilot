@@ -33,6 +33,7 @@ from jobpilot.apply.mapping import FieldPlan, field_needs_answer, is_option_only
 from jobpilot.apply.open_ended import fill_open_ended, llm_submit_block
 from jobpilot.apply.pacing import next_submit_at
 from jobpilot.apply.policy import SubmitContext, decide
+from jobpilot.apply.questions import answers_compatible, is_company_specific, question_detail
 from jobpilot.apply.runner import SUBMIT_PHRASE, MemoryFiller, apply_html, execute_plan
 from jobpilot.apply.standing import StandingAnswers, parse_sensitive
 from jobpilot.config import CompanySource, FeedSource, ProviderSettings
@@ -368,6 +369,33 @@ def _answers(store: Store, user_id: str) -> list[AnswerEntry]:
     ]
 
 
+def _queue_unknowns(
+    store: Any,
+    user_id: str,
+    job_id: str,
+    application_id: str,
+    plan: Any,
+    company: str,
+    title: str,
+) -> None:
+    """Queue each unanswered question with the options and follow-up context."""
+    fields_by_label: dict[str, Any] = {}
+    for field in plan.fields:
+        label = (field.question or field.label or "").strip()
+        if label and label not in fields_by_label:
+            fields_by_label[label] = field
+    for question in plan.unknown_questions:
+        field = fields_by_label.get(str(question).strip())
+        store.queue_question(
+            user_id,
+            job_id,
+            application_id,
+            question,
+            normalize_question(question),
+            detail=question_detail(field, company, title),
+        )
+
+
 def _review_payload(plan: Any, execution: Any | None = None) -> dict[str, Any]:
     fields = []
     for item in plan.fields:
@@ -503,6 +531,7 @@ def _attach_render(
         resume_path=resume_path,
         mode="dry-run",
         standing=standing,
+        company=job.company,
     )
     rendered_plan.fields = dedupe_fields(rendered_plan.fields)
     thin = len(plan.fields) < 2 or job.source == "ashby" or missing_core_fields(plan) is not None
@@ -555,6 +584,7 @@ def _form_plan(
                     resume_path=resume_path,
                     cover_path=cover_path,
                     standing=standing,
+                    company=job.company,
                 )
                 notes["form_source"] = "greenhouse_questions"
         except Exception as exc:
@@ -570,6 +600,7 @@ def _form_plan(
             resume_path=resume_path,
             mode="dry-run",
             standing=standing,
+            company=job.company,
         )
         plan.fields = dedupe_fields(plan.fields)
         notes.setdefault("form_source", "html")
@@ -674,8 +705,7 @@ def prepare_application(
         bullet_ids=record.bullet_ids,
         review=review,
     )
-    for question in plan.unknown_questions:
-        store.queue_question(user_id, job.id, application_id, question, normalize_question(question))
+    _queue_unknowns(store, user_id, job.id, application_id, plan, job.company, job.title)
     if source in {"platform", "user"}:
         charge(store, user_id, provider, source)
     return application_id
@@ -1167,6 +1197,7 @@ def run_apply(
                 headed=False,
                 interactive=False,
                 standing=load_standing(store, user_id, settings),
+                company=str(application.get("company") or ""),
             )
         except RuntimeError as exc:
             store.clear_submit_claim(user_id, application_id)
@@ -1183,14 +1214,15 @@ def run_apply(
                 result=review,
                 submitted=False,
             )
-            for question in plan.unknown_questions:
-                store.queue_question(
-                    user_id,
-                    application["job_id"] or "",
-                    application_id,
-                    question,
-                    normalize_question(question),
-                )
+            _queue_unknowns(
+                store,
+                user_id,
+                application["job_id"] or "",
+                application_id,
+                plan,
+                str(application.get("company") or ""),
+                str(application.get("title") or ""),
+            )
             return {"status": "needs_you", "detail": "playwright-missing"}
         else:
             execution_status = execution.status
@@ -1264,14 +1296,15 @@ def run_apply(
     )
     if status not in {"submitted", "submit_unconfirmed"}:
         store.clear_submit_claim(user_id, application_id)
-    for question in plan.unknown_questions:
-        store.queue_question(
-            user_id,
-            application["job_id"] or "",
-            application_id,
-            question,
-            normalize_question(question),
-        )
+    _queue_unknowns(
+        store,
+        user_id,
+        application["job_id"] or "",
+        application_id,
+        plan,
+        str(application.get("company") or ""),
+        str(application.get("title") or ""),
+    )
     if plan.human_challenge:
         host = url.split("/")[2] if "://" in url else ""
         if host:
@@ -1339,6 +1372,50 @@ def _notify_submitted(
         except Exception as exc:
             log_event("notify.failed", user_id=user_id, error=type(exc).__name__)
     store.notify(user_id, "application_submitted", {"company": company, "title": title, "status": status}, channel)
+
+
+def _fan_out_resolved(
+    store: Any,
+    user_id: str,
+    application_id: str,
+    company: str,
+    resolved: list[str],
+    open_rows: list[dict[str, Any]],
+) -> None:
+    """Replan other applications that ask a question this answer just cleared."""
+    if not resolved or not hasattr(store, "enqueue"):
+        return
+    from jobpilot.answers.bank import match_question
+
+    entries = _answers(store, user_id) if hasattr(store, "answers") else []
+    resolved_norms = {normalize_question(question) for question in resolved if question}
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
+    seen: set[str] = set()
+    for row in open_rows:
+        app_id = str(row.get("application_id") or "")
+        if not app_id or app_id == application_id or app_id in seen:
+            continue
+        question = str(row.get("question") or "")
+        row_company = str(row.get("company") or "")
+        exact = any(
+            normalize_question(question) == normalize_question(saved)
+            and answers_compatible(question, row_company, saved, company)
+            for saved in resolved
+            if saved
+        )
+        fuzzy = False
+        if not exact and entries and not is_company_specific(question):
+            found = match_question(question, entries, company=row_company or None)
+            fuzzy = found is not None and normalize_question(found.question) in resolved_norms
+        if not exact and not fuzzy:
+            continue
+        seen.add(app_id)
+        store.enqueue(
+            "replan_application",
+            user_id,
+            {"application_id": app_id},
+            f"replan:{app_id}:{stamp}",
+        )
 
 
 def replan_application(store: Store, user_id: str, application_id: str, settings: WorkerSettings) -> str:
@@ -1429,9 +1506,18 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
         submitted=False,
     )
     still_pending = {normalize_question(question) for question in plan.unknown_questions}
+    open_rows = store.open_questions(user_id) if hasattr(store, "open_questions") else []
+    mine = [row for row in open_rows if str(row.get("application_id") or "") == application_id]
     store.resolve_pending(user_id, application_id, still_pending)
-    for question in plan.unknown_questions:
-        store.queue_question(user_id, job.id, application_id, question, normalize_question(question))
+    _queue_unknowns(store, user_id, job.id, application_id, plan, job.company, job.title)
+    resolved = [
+        str(row.get("question") or "")
+        for row in mine
+        if {str(row.get("normalized") or ""), normalize_question(str(row.get("question") or ""))}.isdisjoint(
+            still_pending
+        )
+    ]
+    _fan_out_resolved(store, user_id, application_id, job.company, resolved, open_rows)
     if status == "prepared":
         _maybe_auto_apply(store, user_id, application_id, settings)
     log_event(

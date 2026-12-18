@@ -146,9 +146,15 @@ def canonical_apply_url(url: str) -> str:
 
 
 def normalize_question(question: str) -> str:
+    """Lowercase key for a screening question.
+
+    Punctuation, a trailing asterisk, and a trailing "required" marker do not
+    make a second copy of the same question.
+    """
     text = question.casefold()
     text = re.sub(r"[^a-z0-9\s]", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"(?:\s+required|\s+mandatory)$", "", text).strip()
 
 
 def excerpt(text: str, limit: int = 6000) -> str:
