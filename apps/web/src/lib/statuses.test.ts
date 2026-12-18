@@ -21,6 +21,17 @@ describe("approval gates", () => {
     expect(dryRunHeadline(null)).toMatch(/No apply result/);
   });
 
+  it("shows the real hold reason instead of the generic dry-run line", () => {
+    expect(
+      dryRunHeadline({
+        submitted: false,
+        status: "dry_run",
+        blocked_reason: "dry-run stops before submit",
+        hold_reason: "this company already has an application today",
+      }),
+    ).toBe("this company already has an application today");
+  });
+
   it("explains a manual application and the next step", () => {
     expect(manualNextStep()).toMatch(/apply yourself/);
     expect(dryRunHeadline({ submitted: false, status: "manual" })).toMatch(/apply yourself/);

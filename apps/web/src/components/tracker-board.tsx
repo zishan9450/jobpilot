@@ -93,7 +93,7 @@ export function TrackerBoard({ userId, cards }: { userId: string; cards: Tracker
                     <p className="text-muted-foreground">{card.company}</p>
                     {card.status === "manual" ? <p className="mt-1 text-xs">{manualNextStep()}</p> : null}
                     {card.review?.hold_reason ? (
-                      <p className="mt-1 text-xs text-muted-foreground">Why not submitted: {card.review.hold_reason}</p>
+                      <p className="mt-1 text-xs">Why not submitted: {card.review.hold_reason}</p>
                     ) : null}
                     {card.url ? (
                       <a className="text-primary underline" href={card.url}>

@@ -15,7 +15,7 @@ import httpx
 
 from jobpilot.answers.bank import AnswerEntry
 from jobpilot.apply.audit import redact_audit_fields
-from jobpilot.apply.confirm import confirmation_text, job_still_open
+from jobpilot.apply.confirm import ats_probe_url, confirmation_text, job_still_open, posting_is_closed
 from jobpilot.apply.detect import detect_ats
 from jobpilot.apply.forms import (
     application_url,
@@ -349,6 +349,19 @@ def score_user(
     return {"scored": scored}
 
 
+def _llm_answer_entries(plan: Any) -> list[AnswerEntry]:
+    """Drafts the live page should reuse. The browser rebuilds the plan from HTML."""
+    entries: list[AnswerEntry] = []
+    for field in plan.fields:
+        if field.source != "llm" or field.action not in {"fill", "select", "check"}:
+            continue
+        value = (field.value or "").strip()
+        question = (field.question or field.label or "").strip()
+        if value and question:
+            entries.append(AnswerEntry(question=question, answer=value, tags=()))
+    return entries
+
+
 def _answers(store: Store, user_id: str) -> list[AnswerEntry]:
     return [
         AnswerEntry(question=question, answer=answer, tags=tuple(tags))
@@ -384,6 +397,12 @@ def _queue_unknowns(
 
 
 def _review_payload(plan: Any, execution: Any | None = None) -> dict[str, Any]:
+    fields = []
+    for item in plan.fields:
+        data = asdict(item)
+        # Option lists (a full country dropdown) are only needed while answering.
+        data.pop("options", None)
+        fields.append(data)
     payload: dict[str, Any] = {
         "ats": plan.ats,
         "url": plan.url,
@@ -391,7 +410,7 @@ def _review_payload(plan: Any, execution: Any | None = None) -> dict[str, Any]:
         "manual_reason": plan.manual_reason,
         "human_challenge": plan.human_challenge,
         "unknown_questions": list(plan.unknown_questions),
-        "fields": [asdict(item) for item in plan.fields],
+        "fields": fields,
     }
     if execution is not None:
         payload["status"] = execution.status
@@ -403,16 +422,51 @@ def _review_payload(plan: Any, execution: Any | None = None) -> dict[str, Any]:
     return payload
 
 
-def _fetch_html(url: str, settings: WorkerSettings) -> str:
-    if not url:
+CLOSED_REASON = "the job is no longer open"
+
+
+def _cover_file(destination: Path, note: str) -> str:
+    if not note.strip():
         return ""
+    cover_file = destination / "cover.md"
+    cover_file.parent.mkdir(parents=True, exist_ok=True)
+    cover_file.write_text(note, encoding="utf-8")
+    return str(cover_file)
+
+
+def _fetch_page(url: str, settings: WorkerSettings) -> tuple[int, str]:
+    if not url:
+        return 0, ""
     try:
         response = public_get(url, timeout=20, headers={"User-Agent": settings.user_agent})
     except (httpx.HTTPError, UnsafeURL):
+        return 0, ""
+    return response.status_code, response.text or ""
+
+
+def _fetch_html(url: str, settings: WorkerSettings) -> str:
+    status, text = _fetch_page(url, settings)
+    if status >= 400:
         return ""
-    if response.status_code >= 400:
-        return ""
-    return response.text
+    return text
+
+
+def _load_posting(job: JobPosting, settings: WorkerSettings) -> tuple[int, str, bool]:
+    """Page status, body, and whether the posting is confirmed closed.
+
+    Greenhouse, Ashby, and Lever removals are a 404 or 410 on the posting or
+    on the public job API. A company careers shell that still returns 200 is
+    not used once that API says the job is gone.
+    """
+    status, text = _fetch_page(job.url or "", settings)
+    if posting_is_closed(status, text):
+        return status, text, True
+    probe = ats_probe_url(job.source, job.board, job.external_id, job.url)
+    if probe:
+        probed_status, probed_text = _fetch_page(probe, settings)
+        if posting_is_closed(probed_status, probed_text):
+            return probed_status, probed_text, True
+    return status, text, False
 
 
 def load_standing(store: Store, user_id: str, settings: WorkerSettings) -> StandingAnswers | None:
@@ -575,11 +629,21 @@ def prepare_application(
     if profile is None or not profile.experience:
         log_event("prepare.skipped", user_id=user_id, job_id=job.id, reason="profile not locked")
         return None
+    if html is None:
+        _status, page, closed = _load_posting(job, settings)
+    else:
+        page = html
+        closed = posting_is_closed(200, html)
+    if closed:
+        application_id = _save_closed(store, user_id, job)
+        if hasattr(store, "resolve_pending"):
+            store.resolve_pending(user_id, application_id, set())
+        log_event("prepare.closed", user_id=user_id, job_id=job.id, application_id=application_id)
+        return application_id
     output = Path("data/tailored") / user_id / safe_id(job.id)
     record = tailor_job(profile, job, output_dir=output, provider=provider, strict=False)
     if record is None or not record.resume_md:
         return None
-    page = html if html is not None else _fetch_html(job.url, settings)
     answers = _answers(store, user_id)
     cover_file = Path(record.cover_path) if record.cover_path else output / "cover.md"
     if record.cover_note and not cover_file.exists():
@@ -699,6 +763,52 @@ def _notify_prepared(store: Store, user_id: str, count: int, settings: WorkerSet
     store.notify(user_id, "matches_ready", {"count": count, "subject": subject}, channel)
 
 
+def _save_closed(store: Store, user_id: str, job: JobPosting) -> str:
+    review = {"hold_reason": CLOSED_REASON, "closed": True, "ats": job.source}
+    application_id = store.save_application(
+        user_id,
+        job,
+        status="rejected",
+        ats=job.source or "",
+        notes=CLOSED_REASON,
+        resume_md="",
+        cover_note="",
+        summary="",
+        validation_ok=False,
+        violations=[],
+        rejected_drafts=[],
+        used_fallback=False,
+        bullet_ids=[],
+        review=review,
+    )
+    # save_application only overwrites matched or prepared rows. A posting that
+    # was already parked in needs_you still has to become rejected.
+    current = store.get_application(user_id, application_id) if hasattr(store, "get_application") else None
+    if current is not None and current.get("status") not in {
+        "rejected",
+        "submitted",
+        "submit_unconfirmed",
+        "withdrawn",
+    }:
+        _record_closed(store, user_id, application_id, current, job.source or "")
+    return application_id
+
+
+def _record_closed(store: Store, user_id: str, application_id: str, application: dict[str, Any], ats: str) -> None:
+    review = application.get("review") if isinstance(application.get("review"), dict) else {}
+    review = {**review, "hold_reason": CLOSED_REASON, "closed": True}
+    store.record_apply(
+        user_id,
+        application_id,
+        status="rejected",
+        ats=ats or str(application.get("ats") or ""),
+        notes=CLOSED_REASON,
+        review=review,
+        result=review,
+        submitted=False,
+    )
+
+
 def _remember_hold(store: Store, user_id: str, application: dict[str, Any], reason: str) -> None:
     review = application.get("review") if isinstance(application.get("review"), dict) else {}
     review = {**review, "hold_reason": reason}
@@ -780,6 +890,7 @@ def _submit_decision(
     min_label = str(flags.get("auto_submit_min_label") or "partial")
     if min_label not in {"strong", "partial"}:
         min_label = "partial"
+    application_id = str(application.get("id") or "")
     ctx = SubmitContext(
         source=source,
         policy_on=bool(flags.get("auto_submit")),
@@ -792,7 +903,7 @@ def _submit_decision(
         challenge=challenge,
         prompt_injection=bool(review.get("prompt_injection") or injection_note(page)),
         validation_ok=bool(application.get("validation_ok")),
-        submits_today=store.submits_today(user_id, tz),
+        submits_today=store.submits_today(user_id, tz, exclude_application_id=application_id),
         daily_cap=int(flags.get("daily_application_cap") or 5),
         company_recent=store.company_recent(user_id, company, days) if company else False,
         ats=str(application.get("ats") or (plan.ats if plan is not None else "")),
@@ -803,7 +914,11 @@ def _submit_decision(
         form_gap=form_gap or "",
         llm_block=llm_block,
         min_label=min_label,
-        company_today=store.company_submitted_today(user_id, company, tz) if company else False,
+        company_today=store.company_submitted_today(
+            user_id, company, tz, exclude_application_id=application_id
+        )
+        if company
+        else False,
     )
     return decide(ctx)
 
@@ -812,7 +927,12 @@ def _maybe_auto_apply(store: Store, user_id: str, application_id: str, settings:
     """Queue a live submit only when the policy already looks satisfied. The worker rechecks."""
     flags = store.preferences_flags(user_id) or {}
     application = store.get_application(user_id, application_id)
-    if application is None or application["status"] in {"submitted", "submit_unconfirmed"}:
+    if application is None or application["status"] in {
+        "submitted",
+        "submit_unconfirmed",
+        "rejected",
+        "withdrawn",
+    }:
         return
     if flags.get("auto_apply") and not flags.get("pause_all"):
         store.enqueue(
@@ -843,6 +963,7 @@ def _maybe_auto_apply(store: Store, user_id: str, application_id: str, settings:
         {"application_id": application_id, "mode": "submit", "source": "auto"},
         f"apply:{application_id}:submit",
         run_after=when,
+        active_only=True,
     )
 
 
@@ -972,23 +1093,6 @@ def run_apply(
         raise RuntimeError("locked profile missing")
     job = store.get_job(application["job_id"]) if application["job_id"] else None
     url = (job.url if job else "") or application["url"]
-    page = html if html is not None else _fetch_html(url, settings)
-    wanted = mode if mode in {"dry-run", "submit"} else "dry-run"
-    if wanted == "submit" and source not in {"auto", "bulk"} and application["status"] != "approved":
-        wanted = "dry-run"
-    confirm = SUBMIT_PHRASE if wanted == "submit" else None
-    detection = detect_ats(url or "", page)
-    destination = Path("data/tailored") / user_id / safe_id(application["job_id"] or application_id)
-    resume_path = uploadable_resume(
-        destination,
-        application.get("resume_md") or "",
-        _original_pdf(store, user_id, settings),
-    )
-    cover_path = ""
-    if application["cover_note"]:
-        cover_file = destination / "cover.md"
-        cover_file.write_text(application["cover_note"], encoding="utf-8")
-        cover_path = str(cover_file)
     if job is None:
         job = JobPosting(
             source=application["ats"] or "manual",
@@ -1003,6 +1107,27 @@ def run_apply(
             department="",
             posted_at=None,
         )
+    if html is None:
+        _page_status, page, closed = _load_posting(job, settings)
+    else:
+        page = html
+        closed = posting_is_closed(200, html)
+    if closed:
+        _record_closed(store, user_id, application_id, application, job.source or str(application.get("ats") or ""))
+        log_event("apply.closed", user_id=user_id, application_id=application_id)
+        return {"status": "rejected", "mode": "dry-run"}
+    wanted = mode if mode in {"dry-run", "submit"} else "dry-run"
+    if wanted == "submit" and source not in {"auto", "bulk"} and application["status"] != "approved":
+        wanted = "dry-run"
+    confirm = SUBMIT_PHRASE if wanted == "submit" else None
+    detection = detect_ats(url or "", page)
+    destination = Path("data/tailored") / user_id / safe_id(application["job_id"] or application_id)
+    resume_path = uploadable_resume(
+        destination,
+        application.get("resume_md") or "",
+        _original_pdf(store, user_id, settings),
+    )
+    cover_path = _cover_file(destination, str(application.get("cover_note") or ""))
     plan, extra = _form_plan(
         job,
         profile,
@@ -1052,6 +1177,7 @@ def run_apply(
         try:
             from jobpilot.apply.browser import run_browser
 
+            drafted = _llm_answer_entries(plan)
             browser_settings = SimpleNamespace(
                 storage_state_dir=settings.session_dir / user_id,
                 apply_timeout_ms=30000,
@@ -1062,7 +1188,7 @@ def run_apply(
                 html_path=None,
                 url=url,
                 profile=profile,
-                answers=_answers(store, user_id),
+                answers=_answers(store, user_id) + drafted,
                 cover=application["cover_note"] or "",
                 resume_path=resume_path,
                 settings=browser_settings,  # type: ignore[arg-type]
@@ -1126,6 +1252,8 @@ def run_apply(
             review[key] = previous[key]
     if hold_reason:
         review["hold_reason"] = hold_reason
+        if review.get("blocked_reason") in {None, "", "dry-run stops before submit"}:
+            review["blocked_reason"] = hold_reason
     elif status in {"submitted", "submit_unconfirmed"}:
         review.pop("hold_reason", None)
     if execution.screenshot:
@@ -1310,7 +1438,13 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
     if job is None:
         log_event("replan.finished", user_id=user_id, application_id=application_id, outcome="missing", wrote=False)
         return "missing"
-    page = _fetch_html(job.url, settings)
+    _page_status, page, closed = _load_posting(job, settings)
+    if closed:
+        _record_closed(store, user_id, application_id, application, job.source)
+        if hasattr(store, "resolve_pending"):
+            store.resolve_pending(user_id, application_id, set())
+        log_event("replan.finished", user_id=user_id, application_id=application_id, outcome="rejected", wrote=True)
+        return "rejected"
     standing = load_standing(store, user_id, settings)
     destination = Path("data/tailored") / user_id / safe_id(application["job_id"] or application_id)
     resume_path = uploadable_resume(
@@ -1318,13 +1452,14 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
         application.get("resume_md") or "",
         _original_pdf(store, user_id, settings),
     )
+    cover_path = _cover_file(destination, str(application.get("cover_note") or ""))
     plan, extra = _form_plan(
         job,
         profile,
         _answers(store, user_id),
         cover=application["cover_note"] or "",
         resume_path=resume_path,
-        cover_path="",
+        cover_path=cover_path,
         html=page,
         settings=settings,
         render=True,
@@ -1342,13 +1477,19 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
         resume_text=str(application.get("resume_md") or ""),
     )
     gap = _form_gap(plan, str(extra.get("form_source") or ""))
-    blocked = gap or any(field_needs_answer(field) for field in plan.fields)
+    challenge = plan.human_challenge or (extra.get("human_challenge") if isinstance(extra, dict) else None)
+    wall = f"{challenge} detected" if challenge else ""
+    if not wall and not plan.supported:
+        wall = plan.manual_reason or "this ATS is not supported"
+    blocked = bool(gap or wall or any(field_needs_answer(field) for field in plan.fields))
     status = "needs_you" if blocked else "prepared"
     review = application["review"] if isinstance(application["review"], dict) else {}
     review = {**review, **_review_payload(plan)}
     review.update(extra)
     if gap:
         review["hold_reason"] = gap
+    elif wall:
+        review["hold_reason"] = wall
     elif status == "needs_you":
         llm_reason = llm_submit_block(plan.fields, allow=_allow_llm(store, user_id))
         review["hold_reason"] = llm_reason or "unanswered required field"

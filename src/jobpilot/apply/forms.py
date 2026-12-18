@@ -137,10 +137,6 @@ def plan_from_questions(
     unknown: list[str] = []
     required = False
 
-    def push(field: FieldPlan) -> None:
-        field.required = required
-        fields.append(field)
-
     for question in questions:
         if not isinstance(question, dict):
             continue
@@ -156,6 +152,13 @@ def plan_from_questions(
         selector = name
         required = bool(question.get("required"))
         multi = is_multi_kind(kind)
+
+        def push(field: FieldPlan, choice_options: list[str] = options) -> None:
+            field.required = required
+            if choice_options and is_choice_kind(field.kind or "") and not field.options:
+                field.options = list(choice_options)
+            fields.append(field)
+
         if is_option_only(label):
             push(FieldPlan(selector, label, kind, "skip", None, "option"))
             continue

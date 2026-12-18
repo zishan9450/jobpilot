@@ -14,9 +14,13 @@ from jobpilot.apply.mapping import ApplyPlan, FieldPlan, is_choice_kind
 from jobpilot.apply.standing import StandingAnswers, is_sensitive_label
 from jobpilot.profile import Profile
 from jobpilot.tailor.facts import ProseContext, validate_prose
+from jobpilot.worker.log import log_event
 
 # Below this, the draft is shown for review and auto-submit stays blocked.
 LLM_CONFIDENCE_GATE = 0.75
+# A truncated country list must not be guessed from. Deterministic matching covers those.
+_MAX_CHOICE_OPTIONS = 40
+_APPLIED = {"fill", "select", "check"}
 
 _NO_LLM = re.compile(
     r"(?i)("
@@ -56,6 +60,48 @@ def is_open_ended(field: FieldPlan) -> bool:
     if kind not in _TEXT_KINDS and "text" not in kind:
         return False
     return not blocks_llm(field.label or field.question or "")
+
+
+def _is_multi(kind: str) -> bool:
+    folded = (kind or "").casefold()
+    return "multi_select" in folded and "single" not in folded
+
+
+def is_choice_question(field: FieldPlan) -> bool:
+    """A required non-sensitive choice the model may answer from its own options."""
+    if not field.required or field.action not in {"queue", "review"}:
+        return False
+    if (field.value or "").strip():
+        return False
+    if not is_choice_kind(field.kind or ""):
+        return False
+    if not field.options:
+        return False
+    return not blocks_llm(field.label or field.question or "")
+
+
+def _exact_option(answer: str, options: list[str]) -> str | None:
+    folded = (answer or "").strip().casefold().strip("\"'")
+    if not folded:
+        return None
+    for option in options:
+        if option.casefold().strip() == folded:
+            return option
+    return None
+
+
+def accepted_option(answer: str, options: list[str], *, multi: bool) -> str | None:
+    """The option text, or None when the draft is not one of the field's choices."""
+    if multi:
+        parts = [part.strip() for part in (answer or "").split("|") if part.strip()]
+        picked: list[str] = []
+        for part in parts:
+            match = _exact_option(part, options)
+            if match is None or match in picked:
+                return None
+            picked.append(match)
+        return " | ".join(picked) if picked else None
+    return _exact_option(answer, options)
 
 
 def public_standing_text(standing: StandingAnswers | None) -> str:
@@ -120,7 +166,9 @@ def llm_submit_block(fields: list[FieldPlan], *, allow: bool) -> str:
     """Why an LLM draft must not be auto-submitted. Empty when it may."""
     pending = [field for field in fields if field.source == "llm" and _blocks(field)]
     filled = [
-        field for field in fields if field.source == "llm" and field.action == "fill" and (field.value or "").strip()
+        field
+        for field in fields
+        if field.source == "llm" and field.action in _APPLIED and (field.value or "").strip()
     ]
     if not allow and (pending or filled):
         return "LLM answers are turned off for auto-submit"
@@ -149,27 +197,55 @@ def fill_open_ended(
     for question in plan.unknown_questions:
         kept.append(question)
     for field in plan.fields:
-        if not is_open_ended(field):
+        label = field.label or field.question or ""
+        choice = is_choice_question(field)
+        if not choice and not is_open_ended(field):
             continue
-        draft = _ask(provider, field.label or field.question or "", corpus, company, title, description)
+        if choice and len(field.options) > _MAX_CHOICE_OPTIONS:
+            _skip("too_many_options", label, options=len(field.options))
+            continue
+        draft = _ask(
+            provider,
+            label,
+            corpus,
+            company,
+            title,
+            description,
+            options=list(field.options) if choice else None,
+            multi=_is_multi(field.kind or ""),
+        )
         if draft is None:
             continue
         answer, confidence = draft
-        if validate_prose(answer, profile, context):
-            continue
-        skill = invented_skill(answer, corpus, allowed)
-        if skill:
-            continue
+        if choice:
+            picked = accepted_option(answer, field.options, multi=_is_multi(field.kind or ""))
+            if not picked:
+                _skip("invalid_option", label)
+                continue
+            answer = picked
+        else:
+            violations = validate_prose(answer, profile, context)
+            if violations:
+                _skip("validate_prose", label, detail=violations[0].kind)
+                continue
+            skill = invented_skill(answer, corpus, allowed)
+            if skill:
+                _skip("invented_skill", label, detail=skill)
+                continue
+        if confidence < LLM_CONFIDENCE_GATE:
+            _skip("low_confidence", label, confidence=confidence)
         field.value = answer
         field.source = "llm"
         field.confidence = confidence
         field.question = field.question or field.label
         usable = allow and confidence >= LLM_CONFIDENCE_GATE
-        field.action = "fill" if usable else "review"
+        if choice:
+            field.action = "select" if usable else "review"
+        else:
+            field.action = "fill" if usable else "review"
         if usable:
-            label = (field.label or "").strip()
             question = (field.question or "").strip()
-            kept = [item for item in kept if item.strip() not in {label, question}]
+            kept = [item for item in kept if item.strip() not in {(label or "").strip(), question}]
     plan.unknown_questions = kept
 
 
@@ -179,6 +255,10 @@ def _blocks(field: FieldPlan) -> bool:
     return field_needs_answer(field)
 
 
+def _skip(reason: str, label: str, **fields: object) -> None:
+    log_event("llm.draft_skipped", reason=reason, label=(label or "")[:180], **fields)
+
+
 def _ask(
     provider: Completer,
     label: str,
@@ -186,25 +266,53 @@ def _ask(
     company: str,
     title: str,
     description: str,
+    *,
+    options: list[str] | None = None,
+    multi: bool = False,
 ) -> tuple[str, float] | None:
-    system = (
-        "You write one short answer to a job-application question. "
-        "Use ONLY the facts in the user message. "
-        "Do not invent employers, titles, dates, numbers, or skills. "
-        "If the facts are not enough, return an empty answer. "
-        'Reply as JSON: {"answer": "...", "confidence": 0.0}'
-    )
-    user = (
-        f"Question: {label}\n\n"
-        f"Target role: {title} at {company}\n"
-        f"Job description:\n{(description or '')[:4000]}\n\n"
-        f"Locked facts:\n{corpus[:8000]}"
-    )
+    if options:
+        listed = "\n".join(f"- {option}" for option in options)
+        system = (
+            "You answer one job-application choice question. "
+            "Use ONLY the facts in the user message. "
+            "Reply with one of the listed options, copied exactly. "
+            "Do not invent employers, titles, dates, numbers, skills, or options. "
+            "If the facts do not support a listed option, return an empty answer. "
+            'Reply as JSON: {"answer": "...", "confidence": 0.0}'
+        )
+        if multi:
+            system += ' For more than one option, separate them with " | ".'
+        user = (
+            f"Question: {label}\n\n"
+            f"Options:\n{listed}\n\n"
+            f"Target role: {title} at {company}\n"
+            f"Job description:\n{(description or '')[:4000]}\n\n"
+            f"Locked facts:\n{corpus[:8000]}"
+        )
+    else:
+        system = (
+            "You write one short answer to a job-application question. "
+            "Use ONLY the facts in the user message. "
+            "Do not invent employers, titles, dates, numbers, or skills. "
+            "If the facts are not enough, return an empty answer. "
+            'Reply as JSON: {"answer": "...", "confidence": 0.0}'
+        )
+        user = (
+            f"Question: {label}\n\n"
+            f"Target role: {title} at {company}\n"
+            f"Job description:\n{(description or '')[:4000]}\n\n"
+            f"Locked facts:\n{corpus[:8000]}"
+        )
     try:
         raw = provider.complete(system, user)
-    except Exception:
+    except Exception as exc:
+        _skip("error", label, error=type(exc).__name__)
         return None
-    return _parse(raw)
+    parsed = _parse(raw)
+    if parsed is None:
+        _skip("empty", label)
+        return None
+    return parsed
 
 
 def _parse(raw: str) -> tuple[str, float] | None:
@@ -219,7 +327,11 @@ def _parse(raw: str) -> tuple[str, float] | None:
         return None
     if not isinstance(payload, dict):
         return None
-    answer = str(payload.get("answer") or "").strip()
+    raw_answer = payload.get("answer")
+    if isinstance(raw_answer, list):
+        answer = " | ".join(str(item).strip() for item in raw_answer if str(item).strip())
+    else:
+        answer = str(raw_answer or "").strip()
     if not answer:
         return None
     try:
