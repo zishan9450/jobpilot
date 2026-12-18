@@ -6,7 +6,14 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
-_CAPTCHA = ("g-recaptcha", "h-captcha", "cf-turnstile", "hcaptcha", "recaptcha/api")
+_SCRIPT = re.compile(r"(?is)<script\b[^>]*>.*?</script>")
+_CAPTCHA_WIDGET = re.compile(
+    r"(?i)("
+    r"""class\s*=\s*["'][^"']*\b(?:g-recaptcha|h-captcha|cf-turnstile)\b"""
+    r"|data-sitekey\s*="
+    r"""|<iframe\b[^>]*\bsrc\s*=\s*["'][^"']*(?:google\.com/recaptcha|hcaptcha\.com|challenges\.cloudflare\.com)"""
+    r")"
+)
 _UNSUPPORTED_HOSTS = (
     "myworkdayjobs.com",
     "workday.com",
@@ -28,7 +35,10 @@ class Detection:
 
 def detect_challenge(html: str) -> str | None:
     folded = html.casefold()
-    if any(marker in folded for marker in _CAPTCHA):
+    # A careers page often loads recaptcha/api.js and never shows a challenge.
+    # Only a widget, site key, or captcha iframe stops the submit.
+    visible = _SCRIPT.sub(" ", html or "")
+    if _CAPTCHA_WIDGET.search(visible):
         return "captcha"
     if re.search(r"type=[\"']password[\"']", folded):
         return "login"

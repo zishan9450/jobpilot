@@ -38,6 +38,7 @@ _SYNONYMS: tuple[tuple[str, str], ...] = (
     ("curriculum", "resume"),
     ("resume", "resume"),
     ("current location", "location"),
+    ("place of residence", "country"),
     ("location", "location"),
     ("city", "location"),
     ("country", "country"),
@@ -68,6 +69,7 @@ class FieldPlan:
     match_score: float | None = None
     required: bool = False
     confidence: float | None = None
+    options: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -279,19 +281,55 @@ def _profile_value(profile: Profile, key: str, cover: str) -> str:
     return values.get(key, "")
 
 
+def _norm_option(text: str) -> str:
+    raw = (text or "").casefold().strip()
+    raw = re.sub(r"[^a-z0-9+#.]+", " ", raw)
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def _has_phrase(needle: str, haystack: str) -> bool:
+    if not needle or not haystack:
+        return False
+    return re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack) is not None
+
+
+def _prefix_collision(left: str, right: str) -> bool:
+    """True when one string merely extends the other, as india/indiana or india/indian."""
+    if not left or not right or left == right:
+        return False
+    short, long = (left, right) if len(left) <= len(right) else (right, left)
+    if long.startswith(short) and not _has_phrase(short, long):
+        return True
+    return any(token.startswith(short) and token != short for token in long.split())
+
+
 def _option_match(answer: str, options: list[str]) -> str | None:
-    folded = answer.casefold().strip()
-    for option in options:
-        if option.casefold().strip() == folded or folded in option.casefold():
-            return option
+    """Exact and whole-phrase matches win. A bare substring does not.
+
+    ``India`` matches ``India`` and ``Republic of India``. It does not match
+    ``Indiana`` or ``British Indian Ocean Territory``.
+    """
+    folded = _norm_option(answer)
+    if not folded:
+        return None
+    exact = [option for option in options if _norm_option(option) == folded]
+    if exact:
+        return min(exact, key=len)
+    bounded = [option for option in options if _has_phrase(folded, _norm_option(option))]
+    if bounded:
+        bounded.sort(key=lambda option: (len(_norm_option(option)), option))
+        return bounded[0]
     best_option = ""
     best_score = 0.0
     for option in options:
-        score = float(fuzz.token_set_ratio(folded, option.casefold()))
+        norm = _norm_option(option)
+        if _prefix_collision(folded, norm):
+            continue
+        score = float(fuzz.token_set_ratio(folded, norm))
         if score > best_score:
             best_score = score
             best_option = option
-    if best_score >= 90:
+    if best_score >= 90 and best_option:
         return best_option
     return None
 
@@ -518,7 +556,17 @@ def match_option(answer: str, options: list[str]) -> str | None:
         picked = _yes_no_option(answer, options)
         if picked:
             return picked
-    return _option_match(answer, options)
+    picked = _option_match(answer, options)
+    if picked and _norm_option(picked) == _norm_option(answer):
+        return picked
+    country = _country(answer)
+    if country and _norm_option(country) != _norm_option(answer):
+        country_hit = _option_match(country, options)
+        if country_hit and _norm_option(country_hit) == _norm_option(country) and picked is None:
+            # "Pune" or "Pune, India" against a country dropdown. A city that is
+            # itself one of the options still wins above, via the exact match.
+            return country_hit
+    return picked
 
 
 def decline_option(options: list[str]) -> str | None:
@@ -806,6 +854,14 @@ def map_fields(
             )
         )
     stamp_required(fields, controls)
+    options_by_label: dict[str, list[str]] = {}
+    for control in controls:
+        label = (control.label or "").strip()
+        if label and control.options:
+            options_by_label.setdefault(label, list(control.options))
+    for item in fields:
+        if not item.options:
+            item.options = list(options_by_label.get((item.label or "").strip(), []))
     unknown = settle_optional(fields, unknown)
     return ApplyPlan(
         ats=ats,

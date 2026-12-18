@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from jobpilot.worker.log import log_event
 from jobpilot.worker.pipeline import (
+    _maybe_auto_apply,
     prepare_application,
     provider_for,
     refresh_user,
@@ -66,7 +67,9 @@ def dispatch(store: Store, settings: WorkerSettings, row: dict) -> None:
         if job is None:
             raise RuntimeError("job not found")
         provider, source = provider_for(store, user_id, settings)
-        prepare_application(store, user_id, job, settings, provider=provider, source=source)
+        application_id = prepare_application(store, user_id, job, settings, provider=provider, source=source)
+        if application_id:
+            _maybe_auto_apply(store, user_id, application_id, settings)
         return
     if kind == "apply":
         application_id = str(payload.get("application_id") or "")

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
+from jobpilot.apply.limits import SubmitEvent, cap_count, company_blocked
 from jobpilot.models import JobPosting
 from jobpilot.profile import Profile, profile_from_mapping
 from jobpilot.score.prefilter import hash_embed
@@ -735,36 +737,21 @@ class Store:
         ).fetchall()
         return [str(row["user_id"]) for row in rows]
 
-    def submits_today(self, user_id: str, tz: str = "UTC") -> int:
-        zone = _zone_name(tz)
-        row = self.conn.execute(
-            """
-            select count(*) as n from work_queue
-            where user_id = %s
-              and kind = 'apply'
-              and payload->>'mode' = 'submit'
-              and status <> 'failed'
-              and run_after >= (date_trunc('day', clock_timestamp() at time zone %s) at time zone %s)
-              and run_after < (date_trunc('day', clock_timestamp() at time zone %s) at time zone %s) + interval '1 day'
-            """,
-            (user_id, zone, zone, zone, zone),
-        ).fetchone()
-        return int(row["n"]) if row else 0
+    def submits_today(self, user_id: str, tz: str = "UTC", *, exclude_application_id: str = "") -> int:
+        start, end = _day_window(tz)
+        events = self._submit_events(user_id, start, end)
+        return cap_count(events, exclude_application_id=exclude_application_id)
 
-    def submit_count_between(self, user_id: str, start: datetime, end: datetime) -> int:
-        row = self.conn.execute(
-            """
-            select count(*) as n from work_queue
-            where user_id = %s
-              and kind = 'apply'
-              and payload->>'mode' = 'submit'
-              and status <> 'failed'
-              and run_after >= %s
-              and run_after < %s
-            """,
-            (user_id, start, end),
-        ).fetchone()
-        return int(row["n"]) if row else 0
+    def submit_count_between(
+        self,
+        user_id: str,
+        start: datetime,
+        end: datetime,
+        *,
+        exclude_application_id: str = "",
+    ) -> int:
+        events = self._submit_events(user_id, start, end)
+        return cap_count(events, exclude_application_id=exclude_application_id)
 
     def prepared_today(self, user_id: str, tz: str = "UTC") -> int:
         zone = _zone_name(tz)
@@ -780,39 +767,71 @@ class Store:
         ).fetchone()
         return int(row["n"]) if row else 0
 
-    def company_submitted_today(self, user_id: str, company: str, tz: str = "UTC") -> bool:
-        zone = _zone_name(tz)
-        row = self.conn.execute(
+    def company_submitted_today(
+        self,
+        user_id: str,
+        company: str,
+        tz: str = "UTC",
+        *,
+        exclude_application_id: str = "",
+    ) -> bool:
+        start, end = _day_window(tz)
+        events = self._submit_events(user_id, start, end, company)
+        return company_blocked(events, exclude_application_id=exclude_application_id)
+
+    def _submit_events(
+        self,
+        user_id: str,
+        start: datetime,
+        end: datetime,
+        company: str = "",
+    ) -> list[SubmitEvent]:
+        """Submissions and apply jobs in [start, end). Company is optional.
+
+        Counting rules live in jobpilot.apply.limits so a running submit does
+        not count itself and a downgraded dry-run does not spend the daily cap.
+        """
+        rows = self.conn.execute(
             """
-            select 1
-            where exists (
-              select 1 from applications
-              where user_id = %s
-                and lower(company) = lower(%s)
-                and status in ('submitted', 'submit_unconfirmed')
-                and coalesce(submitted_at, updated_at) >= (
-                  date_trunc('day', clock_timestamp() at time zone %s) at time zone %s
-                )
-            )
-            or exists (
-              select 1 from work_queue w
-              join applications a
-                on a.user_id = w.user_id
-               and a.id::text = w.payload->>'application_id'
-              where w.user_id = %s
-                and w.kind = 'apply'
-                and w.payload->>'mode' = 'submit'
-                and w.status <> 'failed'
-                and lower(a.company) = lower(%s)
-                and w.run_after >= (date_trunc('day', clock_timestamp() at time zone %s) at time zone %s)
-                and w.run_after < (
-                  date_trunc('day', clock_timestamp() at time zone %s) at time zone %s
-                ) + interval '1 day'
-            )
+            select a.id::text as application_id,
+                   a.status as application_status,
+                   '' as queue_status,
+                   'submit' as mode,
+                   'submission' as kind
+            from applications a
+            where a.user_id = %s
+              and a.status in ('submitted', 'submit_unconfirmed')
+              and coalesce(a.submitted_at, a.updated_at) >= %s
+              and coalesce(a.submitted_at, a.updated_at) < %s
+              and (%s = '' or lower(a.company) = lower(%s))
+            union all
+            select a.id::text,
+                   a.status,
+                   w.status,
+                   coalesce(w.payload->>'mode', ''),
+                   'queue'
+            from work_queue w
+            join applications a
+              on a.user_id = w.user_id
+             and a.id::text = w.payload->>'application_id'
+            where w.user_id = %s
+              and w.kind = 'apply'
+              and w.run_after >= %s
+              and w.run_after < %s
+              and (%s = '' or lower(a.company) = lower(%s))
             """,
-            (user_id, company, zone, zone, user_id, company, zone, zone, zone, zone),
-        ).fetchone()
-        return row is not None
+            (user_id, start, end, company, company, user_id, start, end, company, company),
+        ).fetchall()
+        return [
+            SubmitEvent(
+                application_id=str(row["application_id"] or ""),
+                application_status=str(row["application_status"] or ""),
+                queue_status=str(row["queue_status"] or ""),
+                mode=str(row["mode"] or ""),
+                kind=str(row["kind"] or ""),
+            )
+            for row in rows
+        ]
 
     def preferences_flags(self, user_id: str) -> dict[str, Any] | None:
         return self.conn.execute(
@@ -839,7 +858,28 @@ class Store:
                     select count(*) from work_queue w
                     where w.user_id = a.user_id
                       and w.idempotency_key like 'reeval:' || a.id::text || ':%%'
+                      and w.created_at >= coalesce(
+                        (
+                          select max(stamp) from (
+                            select updated_at as stamp from preferences where user_id = a.user_id
+                            union all
+                            select updated_at from standing_answers where user_id = a.user_id
+                            union all
+                            select updated_at from profiles where user_id = a.user_id
+                            union all
+                            select updated_at from answer_bank where user_id = a.user_id
+                            union all
+                            select updated_at from profile_facts where user_id = a.user_id
+                          ) stamps
+                        ),
+                        '-infinity'::timestamptz
+                      )
                   ) as attempts,
+                  (
+                    select count(*) from work_queue w
+                    where w.user_id = a.user_id
+                      and w.idempotency_key like 'reeval:' || a.id::text || ':%%'
+                  ) as sequence,
                   (
                     select max(w.updated_at) from work_queue w
                     where w.user_id = a.user_id
@@ -1079,9 +1119,12 @@ class Store:
         payload: dict[str, Any],
         key: str,
         run_after: datetime | None = None,
+        *,
+        active_only: bool = False,
     ) -> None:
-        # Any existing row blocks a worker retry of the same key, including a
-        # finished discover tick. People redo actions through enqueue_work.
+        # Discover ticks stay single-use: any existing row blocks the key.
+        # active_only is for a held submit. A finished row can be inserted
+        # again; a queued or running row still blocks. Matches idempotency_blocks.
         when = run_after or datetime.now(timezone.utc)
         self.conn.execute(
             """
@@ -1091,10 +1134,14 @@ class Store:
               select 1 from work_queue
               where idempotency_key = %s::text
                 and user_id is not distinct from %s::uuid
+                and (
+                  %s::boolean = false
+                  or status in ('queued', 'running')
+                )
             )
             on conflict do nothing
             """,
-            (kind, user_id, Json(payload), key, when, key, user_id),
+            (kind, user_id, Json(payload), key, when, key, user_id, active_only),
         )
 
     def claim(self, worker_id: str) -> dict[str, Any] | None:
@@ -1186,13 +1233,18 @@ class Store:
 
 
 def _zone_name(tz: str) -> str:
-    from zoneinfo import ZoneInfo
-
     try:
         ZoneInfo(tz)
     except Exception:
         return "UTC"
     return tz or "UTC"
+
+
+def _day_window(tz: str) -> tuple[datetime, datetime]:
+    zone = ZoneInfo(_zone_name(tz))
+    now = datetime.now(zone)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return start.astimezone(timezone.utc), (start + timedelta(days=1)).astimezone(timezone.utc)
 
 
 def _job(row: dict[str, Any]) -> JobPosting:

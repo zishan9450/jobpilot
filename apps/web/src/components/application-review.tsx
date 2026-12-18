@@ -52,7 +52,13 @@ export function ApplicationReview({
     used_fallback: boolean | null;
     violations: Array<{ kind?: string; text?: string }> | null;
     review: Review | null;
-    apply_result: { submitted?: boolean; status?: string; blocked_reason?: string | null; url?: string } | null;
+    apply_result: {
+      submitted?: boolean;
+      status?: string;
+      blocked_reason?: string | null;
+      hold_reason?: string | null;
+      url?: string;
+    } | null;
     url: string;
   };
 }) {
@@ -113,13 +119,16 @@ export function ApplicationReview({
   }
 
   const gate = { status: application.status, validation_ok: application.validation_ok, ats: application.ats };
+  const hold = application.review?.hold_reason || application.apply_result?.hold_reason || "";
+  const headline = dryRunHeadline(
+    application.apply_result || hold
+      ? { ...(application.apply_result ?? {}), hold_reason: hold || application.apply_result?.hold_reason }
+      : null,
+  );
   return (
     <div className="space-y-4">
-      <p className="text-sm">{dryRunHeadline(application.apply_result)}</p>
-      {application.status === "manual" ? <p className="text-sm">{manualNextStep()}</p> : null}
-      {application.review?.hold_reason ? (
-        <p className="text-sm text-muted-foreground">Why not submitted: {application.review.hold_reason}</p>
-      ) : null}
+      <p className="text-sm">{hold && headline === hold ? `Why not submitted: ${headline}` : headline}</p>
+      {application.status === "manual" && headline !== hold ? <p className="text-sm">{manualNextStep()}</p> : null}
       {application.review?.confirmation ? <p className="text-sm">Confirmation: {application.review.confirmation}</p> : null}
       {application.used_fallback ? <p className="text-sm text-muted-foreground">The summary and cover note fell back to the locked template.</p> : null}
       {(application.violations ?? []).length > 0 ? (
@@ -158,7 +167,14 @@ export function ApplicationReview({
         <p className="text-sm font-medium">Answers</p>
         <ul className="mt-2 divide-y divide-border rounded-lg border border-border bg-card text-sm">
           {(application.review?.fields ?? [])
-            .filter((field) => field.action === "fill" || field.action === "queue" || field.action === "review" || field.action === "upload")
+            .filter((field) =>
+              field.action === "fill" ||
+              field.action === "select" ||
+              field.action === "check" ||
+              field.action === "queue" ||
+              field.action === "review" ||
+              field.action === "upload",
+            )
             .map((field, index) => (
               <li key={index} className="px-3 py-2">
                 <span className="block text-muted-foreground">

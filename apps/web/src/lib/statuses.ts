@@ -59,15 +59,24 @@ export function canSubmit(application: {
   return application.validation_ok === true && supported && application.status === "approved";
 }
 
-export function dryRunHeadline(result: { submitted?: boolean; status?: string; blocked_reason?: string | null } | null) {
+const GENERIC_DRY_RUN = "dry-run stops before submit";
+
+export function dryRunHeadline(
+  result: { submitted?: boolean; status?: string; blocked_reason?: string | null; hold_reason?: string | null } | null,
+) {
   if (!result) return "No apply result yet.";
   if (result.submitted) return "Submitted to the employer.";
+  const hold = (result.hold_reason || "").trim();
+  const blocked = (result.blocked_reason || "").trim();
+  const specific = blocked && blocked !== GENERIC_DRY_RUN ? blocked : "";
   if (result.status === "submit_unconfirmed") {
-    return result.blocked_reason || "Submit was clicked, but the confirmation page was not recognised. It will not be retried.";
+    return hold || specific || "Submit was clicked, but the confirmation page was not recognised. It will not be retried.";
   }
+  if (hold) return hold;
   if (result.status === "needs_answers" || result.status === "needs_human") {
-    return result.blocked_reason || "The worker stopped and left this for you.";
+    return specific || "The worker stopped and left this for you.";
   }
-  if (result.status === "manual") return result.blocked_reason || manualNextStep();
+  if (result.status === "manual") return specific || manualNextStep();
+  if (specific) return specific;
   return "Dry run finished. Nothing was submitted.";
 }
