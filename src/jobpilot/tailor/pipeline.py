@@ -28,6 +28,15 @@ The summary is 1 or 2 sentences. The cover note is under 120 words.
 """
 
 
+def _system_prompt(writing_style: str = "") -> str:
+    from jobpilot.copilot import writing_style_note
+
+    note = writing_style_note(writing_style)
+    if not note:
+        return TAILOR_SYSTEM
+    return TAILOR_SYSTEM + note + "\n"
+
+
 @dataclass
 class TailorStats:
     written: int = 0
@@ -41,6 +50,7 @@ def _draft_with_llm(
     profile: Profile,
     job: JobPosting,
     bullet_ids: list[str],
+    writing_style: str = "",
 ) -> tuple[str, str]:
     facts = [f"- {bullet.text}" for bullet in profile.all_bullets() if bullet.id in set(bullet_ids)]
     facts.extend(
@@ -62,7 +72,7 @@ def _draft_with_llm(
             excerpt(job.description, 2500),
         ]
     )
-    payload = parse_json_object(provider.complete(TAILOR_SYSTEM, user))
+    payload = parse_json_object(provider.complete(_system_prompt(writing_style), user))
     summary = str(payload.get("summary") or "").strip()
     cover = str(payload.get("cover_note") or "").strip()
     if not summary or not cover:
@@ -100,6 +110,7 @@ def tailor_job(
     output_dir: Path,
     provider: LLMProvider | None,
     strict: bool,
+    writing_style: str = "",
 ) -> TailorRecord | None:
     job_text = f"{job.title}\n{job.description}"
     bullet_ids = select_bullet_ids(profile, job_text)
@@ -110,7 +121,9 @@ def tailor_job(
 
     if provider is not None:
         try:
-            drafted_summary, drafted_cover = _draft_with_llm(provider, profile, job, bullet_ids)
+            drafted_summary, drafted_cover = _draft_with_llm(
+                provider, profile, job, bullet_ids, writing_style
+            )
         except Exception as exc:
             rejected.append({"error": f"{type(exc).__name__}: {exc}"})
             drafted_summary, drafted_cover = "", ""

@@ -253,7 +253,7 @@ export function OnboardingWizard({
       const stepped = await supabase.from("profiles").update({ onboarding_step: "done" }).eq("user_id", userId);
       if (stepped.error) throw new Error(stepped.error.message);
       await enqueueWork("refresh", { rescore: true }, minuteKey("refresh", userId));
-      router.push("/dashboard");
+      router.push("/copilots");
       router.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save preferences");
@@ -265,7 +265,7 @@ export function OnboardingWizard({
   return (
     <div className="mx-auto max-w-2xl">
       <p className="text-sm text-muted-foreground">Step {phase === "resume" ? "1" : phase === "facts" ? "2" : "3"} of 3</p>
-      <h1 className="mt-1 font-serif text-4xl">Set up your profile</h1>
+      <h1 className="mt-1 font-bold tracking-tight text-4xl">Set up your profile</h1>
       {phase === "resume" ? (
         <section className="mt-6 space-y-4">
           <p className="text-sm text-muted-foreground">

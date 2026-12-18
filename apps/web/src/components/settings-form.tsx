@@ -185,7 +185,7 @@ export function SettingsForm({
   return (
     <div className="space-y-8">
       <section className="space-y-3">
-        <h2 className="font-serif text-2xl">Applying</h2>
+        <h2 className="font-bold tracking-tight text-2xl">Applying</h2>
         <Label>Titles</Label>
         <Input value={titles} onChange={(event) => setTitles(event.target.value)} />
         <div className="grid gap-3 sm:grid-cols-[8rem_1fr]">
@@ -281,7 +281,7 @@ export function SettingsForm({
         <Button onClick={() => void savePreferences()}>Save</Button>
       </section>
       <section className="space-y-3">
-        <h2 className="font-serif text-2xl">OpenAI key</h2>
+        <h2 className="font-bold tracking-tight text-2xl">OpenAI key</h2>
         <p className="text-sm text-muted-foreground">
           Optional. Stored encrypted. Leave it empty to use the platform key and the monthly quota. Current hint: {keyHint ?? "none"}.
         </p>
@@ -296,7 +296,7 @@ export function SettingsForm({
         </div>
       </section>
       <section className="space-y-3">
-        <h2 className="font-serif text-2xl">Delete account</h2>
+        <h2 className="font-bold tracking-tight text-2xl">Delete account</h2>
         <p className="text-sm text-muted-foreground">
           Removes your profile, resumes, facts, applications, answers, and sign-in. Shared job postings stay, because they are not yours.
         </p>

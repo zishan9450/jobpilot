@@ -37,6 +37,15 @@ from jobpilot.apply.questions import answers_compatible, is_company_specific, qu
 from jobpilot.apply.runner import SUBMIT_PHRASE, MemoryFiller, apply_html, execute_plan
 from jobpilot.apply.standing import StandingAnswers, parse_sensitive
 from jobpilot.config import CompanySource, FeedSource, ProviderSettings
+from jobpilot.copilot import (
+    Copilot,
+    apply_screening,
+    choose_copilot,
+    copilot_from_row,
+    match_floor,
+    profile_for_copilots,
+    relax_internship_block,
+)
 from jobpilot.discover.ashby import parse_ashby
 from jobpilot.discover.boards import host_of, source_url
 from jobpilot.discover.greenhouse import parse_greenhouse
@@ -314,6 +323,76 @@ def _rank_survivors(profile: Profile, preliminary: list[tuple[JobPosting, Any]],
     return [job.id for job, _record in survivors[:limit]]
 
 
+def _active_copilots(store: Store, user_id: str) -> list[Copilot]:
+    loader = getattr(store, "active_copilots", None)
+    if loader is None:
+        return []
+    return [copilot_from_row(row) for row in (loader(user_id) or [])]
+
+
+def _has_copilots(store: Store, user_id: str) -> bool:
+    counter = getattr(store, "copilot_count", None)
+    if counter is None:
+        return False
+    return int(counter(user_id) or 0) > 0
+
+
+def _bound_copilot(
+    store: Store,
+    user_id: str,
+    *,
+    job_id: str = "",
+    application: dict[str, Any] | None = None,
+) -> Copilot | None:
+    loader = getattr(store, "load_copilot", None)
+    if loader is None:
+        return None
+    copilot_id = ""
+    if application and application.get("copilot_id"):
+        copilot_id = str(application["copilot_id"])
+    elif job_id and hasattr(store, "match_copilot_id"):
+        copilot_id = str(store.match_copilot_id(user_id, job_id) or "")
+    if not copilot_id:
+        return None
+    row = loader(user_id, copilot_id)
+    if not row:
+        return None
+    return copilot_from_row(row)
+
+
+def _label_rank(label: str) -> int:
+    return {"filtered": 0, "reject": 0, "weak": 1, "partial": 2, "strong": 3}.get(label, 0)
+
+
+def _overlay_copilot(
+    store: Store,
+    user_id: str,
+    profile: Profile,
+    standing: StandingAnswers | None,
+    *,
+    job_id: str = "",
+    application: dict[str, Any] | None = None,
+) -> tuple[Profile, StandingAnswers | None, Copilot | None]:
+    copilot = _bound_copilot(store, user_id, job_id=job_id, application=application)
+    if copilot is None:
+        return profile, standing, None
+    profile, standing = apply_screening(profile, standing, copilot.screening_overrides)
+    return profile, standing, copilot
+
+
+def _generic_cover_text(store: Store, user_id: str, settings: WorkerSettings, copilot: Copilot) -> str:
+    path = (copilot.cover_letter_path or "").strip()
+    if not path:
+        return ""
+    try:
+        blob = download_resume(settings, user_id, path)
+    except Exception:
+        return ""
+    if not blob or blob.startswith(b"%PDF"):
+        return ""
+    return blob.decode("utf-8", errors="ignore").strip()[:8000]
+
+
 def score_user(
     store: Store,
     user_id: str,
@@ -326,7 +405,10 @@ def score_user(
         return {"scored": 0, "reason": 0}
     if not rescore:
         rescore = store.preferences_newer_than_scores(user_id)
-    embedding = hash_embed(profile_text(profile))
+    gated = _has_copilots(store, user_id)
+    active = _active_copilots(store, user_id) if gated else []
+    scoring_profile = profile_for_copilots(profile, active) if active else profile
+    embedding = hash_embed(profile_text(scoring_profile))
     store.save_profile_embedding(user_id, embedding)
     # shortlist_jobs stays unused: the prefilter has to see every unscored posting,
     # and a vector neighborhood would drop keyword matches.
@@ -334,14 +416,44 @@ def score_user(
     provider, source = provider_for(store, user_id, settings)
     scored = 0
     preliminary = [
-        (job, score_job(profile, job, threshold=settings.prefilter_threshold, provider=None)) for job in jobs
+        (job, score_job(scoring_profile, job, threshold=settings.prefilter_threshold, provider=None))
+        for job in jobs
     ]
-    llm_ids = set(_rank_survivors(profile, preliminary, settings.llm_shortlist))
+    claimed: dict[str, str | None] = {}
+    if gated:
+        gated_rows = []
+        for job, record in preliminary:
+            record = relax_internship_block(record, job, active)
+            chosen = choose_copilot(active, job, record.label, record.final_score)
+            if chosen is None:
+                record.reasons = list(record.reasons) + ["no active copilot matched this job"]
+                record.label = "filtered"
+                record.final_score = 0.0
+                claimed[job.id] = None
+            else:
+                claimed[job.id] = chosen.id
+            gated_rows.append((job, record))
+        preliminary = gated_rows
+    llm_ids = set(_rank_survivors(scoring_profile, preliminary, settings.llm_shortlist))
     try:
         for job, record in preliminary:
-            if provider is not None and job.id in llm_ids:
-                record = score_job(profile, job, threshold=settings.prefilter_threshold, provider=provider)
-            store.upsert_match(user_id, record)
+            if provider is not None and job.id in llm_ids and record.label != "filtered":
+                record = score_job(scoring_profile, job, threshold=settings.prefilter_threshold, provider=provider)
+                if gated:
+                    chosen = choose_copilot(active, job, record.label, record.final_score)
+                    if chosen is None:
+                        record.reasons = list(record.reasons) + ["no active copilot matched this job"]
+                        record.label = "filtered"
+                        record.final_score = 0.0
+                        claimed[job.id] = None
+                    else:
+                        claimed[job.id] = chosen.id
+            store.upsert_match(
+                user_id,
+                record,
+                copilot_id=claimed.get(job.id),
+                set_copilot=gated,
+            )
             scored += 1
     finally:
         charge(store, user_id, provider, source)
@@ -641,16 +753,30 @@ def prepare_application(
         log_event("prepare.closed", user_id=user_id, job_id=job.id, application_id=application_id)
         return application_id
     output = Path("data/tailored") / user_id / safe_id(job.id)
-    record = tailor_job(profile, job, output_dir=output, provider=provider, strict=False)
+    answers = _answers(store, user_id)
+    standing = load_standing(store, user_id, settings)
+    profile, standing, copilot = _overlay_copilot(store, user_id, profile, standing, job_id=job.id)
+    style = copilot.writing_style if copilot else ""
+    record = tailor_job(
+        profile, job, output_dir=output, provider=provider, strict=False, writing_style=style
+    )
     if record is None or not record.resume_md:
         return None
-    answers = _answers(store, user_id)
+    if copilot and copilot.cover_letter_mode == "generic":
+        generic = _generic_cover_text(store, user_id, settings, copilot)
+        if generic:
+            record.cover_note = generic
     cover_file = Path(record.cover_path) if record.cover_path else output / "cover.md"
     if record.cover_note and not cover_file.exists():
         cover_file.parent.mkdir(parents=True, exist_ok=True)
         cover_file.write_text(record.cover_note, encoding="utf-8")
-    standing = load_standing(store, user_id, settings)
-    original = _original_pdf(store, user_id, settings)
+    original = _original_pdf(
+        store,
+        user_id,
+        settings,
+        storage_path=copilot.resume_path if copilot and copilot.resume_path else None,
+        filename=copilot.resume_filename if copilot else None,
+    )
     resume_path = uploadable_resume(output, record.resume_md, original) or record.resume_path
     if str(resume_path).casefold().endswith(".md"):
         resume_path = ""
@@ -677,6 +803,7 @@ def prepare_application(
             standing=standing,
             provider=provider,
             allow=_allow_llm(store, user_id),
+            writing_style=style,
         )
     review = _review_payload(plan)
     review.update(extra)
@@ -704,6 +831,7 @@ def prepare_application(
         used_fallback=record.used_fallback,
         bullet_ids=record.bullet_ids,
         review=review,
+        copilot_id=copilot.id if copilot else None,
     )
     _queue_unknowns(store, user_id, job.id, application_id, plan, job.company, job.title)
     if source in {"platform", "user"}:
@@ -716,7 +844,11 @@ def prepare_top(store: Store, user_id: str, settings: WorkerSettings) -> int:
     if profile is None:
         return 0
     flags = store.preferences_flags(user_id) or {}
+    active = _active_copilots(store, user_id)
+    gated = _has_copilots(store, user_id)
     cap = int(flags.get("daily_application_cap") or profile.preferences.daily_application_cap or 5)
+    if active:
+        cap = max(item.daily_application_cap for item in active)
     tz = str(flags.get("timezone") or "Asia/Kolkata")
     run_limit = prepare_run_limit(
         per_run=settings.prepare_limit,
@@ -726,11 +858,19 @@ def prepare_top(store: Store, user_id: str, settings: WorkerSettings) -> int:
     if run_limit <= 0:
         return 0
     provider, source = provider_for(store, user_id, settings)
-    jobs = [
-        job
-        for job in store.matches_to_prepare(user_id, profile.preferences.prepare_min_score, run_limit * 5)
-        if title_fits(profile.preferences.target_titles, job.title)
-    ][:run_limit]
+    floor = profile.preferences.prepare_min_score
+    if active and any(not item.job_match_enabled for item in active):
+        floor = 0.0
+    jobs = []
+    for job in store.matches_to_prepare(user_id, floor, run_limit * 5):
+        if gated:
+            copilot_id = store.match_copilot_id(user_id, job.id) if hasattr(store, "match_copilot_id") else None
+            if copilot_id:
+                jobs.append(job)
+            continue
+        if title_fits(profile.preferences.target_titles, job.title):
+            jobs.append(job)
+    jobs = jobs[:run_limit]
     made = 0
     try:
         for job in jobs:
@@ -741,17 +881,30 @@ def prepare_top(store: Store, user_id: str, settings: WorkerSettings) -> int:
     finally:
         charge(store, user_id, provider, source)
     if made:
-        _notify_prepared(store, user_id, made, settings)
+        _notify_prepared(
+            store,
+            user_id,
+            made,
+            settings,
+            auto=any(item.apply_mode == "full_auto" for item in active),
+        )
     return made
 
 
-def _notify_prepared(store: Store, user_id: str, count: int, settings: WorkerSettings) -> None:
+def _notify_prepared(store: Store, user_id: str, count: int, settings: WorkerSettings, *, auto: bool = False) -> None:
     contact = store.profile_contact(user_id)
     subject = f"{count} application{'s' if count != 1 else ''} ready to review"
-    body = (
-        "Jobpilot prepared applications from your locked profile. "
-        "Open the app to approve, edit, or reject them. Nothing is submitted until you approve."
-    )
+    if auto:
+        body = (
+            "Jobpilot prepared applications from your locked profile. "
+            "Full auto-apply copilots submit only after the live-submit switch, daily cap, and safety checks pass. "
+            "Manual-review copilots stay in the app until you approve them."
+        )
+    else:
+        body = (
+            "Jobpilot prepared applications from your locked profile. "
+            "Open the app to approve, edit, or reject them. Nothing is submitted until you approve."
+        )
     channel = "in_app"
     if contact and contact["notify_email"] and contact["email"]:
         try:
@@ -891,20 +1044,32 @@ def _submit_decision(
     if min_label not in {"strong", "partial"}:
         min_label = "partial"
     application_id = str(application.get("id") or "")
+    copilot = _bound_copilot(store, user_id, application=application)
+    policy_on = bool(flags.get("auto_submit"))
+    daily_cap = int(flags.get("daily_application_cap") or 5)
+    min_score = 0.65 if flags.get("auto_submit_min_score") is None else float(flags["auto_submit_min_score"])
+    if copilot is not None:
+        policy_on = copilot.apply_mode == "full_auto"
+        daily_cap = int(copilot.daily_application_cap or daily_cap)
+        if copilot.job_match_enabled:
+            level_label, level_score = match_floor(copilot.match_level)
+            if _label_rank(level_label) > _label_rank(min_label):
+                min_label = level_label
+            min_score = max(min_score, level_score)
     ctx = SubmitContext(
         source=source,
-        policy_on=bool(flags.get("auto_submit")),
+        policy_on=policy_on,
         pause_all=bool(flags.get("pause_all")),
         global_live=bool(settings.allow_live_submit),
         label=label,
         score=score,
-        min_score=0.65 if flags.get("auto_submit_min_score") is None else float(flags["auto_submit_min_score"]),
+        min_score=min_score,
         unanswered=unanswered,
         challenge=challenge,
         prompt_injection=bool(review.get("prompt_injection") or injection_note(page)),
         validation_ok=bool(application.get("validation_ok")),
         submits_today=store.submits_today(user_id, tz, exclude_application_id=application_id),
-        daily_cap=int(flags.get("daily_application_cap") or 5),
+        daily_cap=daily_cap,
         company_recent=store.company_recent(user_id, company, days) if company else False,
         ats=str(application.get("ats") or (plan.ats if plan is not None else "")),
         allowlist=allowlist,
@@ -934,19 +1099,23 @@ def _maybe_auto_apply(store: Store, user_id: str, application_id: str, settings:
         "withdrawn",
     }:
         return
-    if flags.get("auto_apply") and not flags.get("pause_all"):
+    copilot = _bound_copilot(store, user_id, application=application)
+    manual_review = copilot is not None and copilot.apply_mode != "full_auto"
+    if (flags.get("auto_apply") or manual_review) and not flags.get("pause_all"):
         store.enqueue(
             "apply",
             user_id,
             {"application_id": application_id, "mode": "dry-run", "source": "auto"},
             f"apply:{application_id}:dry-run",
         )
+    if manual_review:
+        return
     allowed, reason = _submit_decision(store, user_id, application, settings, source="auto", page="")
     if not allowed:
         _remember_hold(store, user_id, application, reason)
         return
     tz = str(flags.get("timezone") or "Asia/Kolkata")
-    cap = int(flags.get("daily_application_cap") or 5)
+    cap = int(copilot.daily_application_cap) if copilot is not None else int(flags.get("daily_application_cap") or 5)
     when = next_submit_at(
         datetime.now(timezone.utc),
         tz,
@@ -999,7 +1168,22 @@ def _takeover_reason(plan: Any, execution: Any) -> str:
     return ""
 
 
-def _original_pdf(store: Store, user_id: str, settings: WorkerSettings) -> bytes | None:
+def _original_pdf(
+    store: Store,
+    user_id: str,
+    settings: WorkerSettings,
+    *,
+    storage_path: str | None = None,
+    filename: str | None = None,
+) -> bytes | None:
+    if storage_path:
+        name = f"{filename or ''} {storage_path}".casefold()
+        if "pdf" not in name:
+            return None
+        try:
+            return download_resume(settings, user_id, storage_path)
+        except Exception:
+            return None
     if not hasattr(store, "primary_resume"):
         return None
     row = store.primary_resume(user_id)
@@ -1025,6 +1209,8 @@ def _draft_answers(
     title: str,
     description: str,
     resume_text: str,
+    standing: StandingAnswers | None = None,
+    writing_style: str = "",
 ) -> None:
     if not hasattr(store, "usage"):
         return
@@ -1039,9 +1225,10 @@ def _draft_answers(
             title=title,
             description=description,
             resume_text=resume_text,
-            standing=load_standing(store, user_id, settings),
+            standing=standing if standing is not None else load_standing(store, user_id, settings),
             provider=provider,
             allow=_allow_llm(store, user_id),
+            writing_style=writing_style,
         )
     finally:
         charge(store, user_id, provider, source)
@@ -1121,11 +1308,20 @@ def run_apply(
         wanted = "dry-run"
     confirm = SUBMIT_PHRASE if wanted == "submit" else None
     detection = detect_ats(url or "", page)
+    standing = load_standing(store, user_id, settings)
+    profile, standing, copilot = _overlay_copilot(store, user_id, profile, standing, application=application)
+    style = copilot.writing_style if copilot else ""
     destination = Path("data/tailored") / user_id / safe_id(application["job_id"] or application_id)
     resume_path = uploadable_resume(
         destination,
         application.get("resume_md") or "",
-        _original_pdf(store, user_id, settings),
+        _original_pdf(
+            store,
+            user_id,
+            settings,
+            storage_path=copilot.resume_path if copilot and copilot.resume_path else None,
+            filename=copilot.resume_filename if copilot else None,
+        ),
     )
     cover_path = _cover_file(destination, str(application.get("cover_note") or ""))
     plan, extra = _form_plan(
@@ -1138,7 +1334,7 @@ def run_apply(
         html=page,
         settings=settings,
         render=html is None,
-        standing=load_standing(store, user_id, settings),
+        standing=standing,
     )
     _draft_answers(
         store,
@@ -1150,6 +1346,8 @@ def run_apply(
         title=job.title,
         description=job.description,
         resume_text=application.get("resume_md") or "",
+        standing=standing,
+        writing_style=style,
     )
     hold_reason = ""
     if wanted == "submit":
@@ -1196,7 +1394,7 @@ def run_apply(
                 confirm=SUBMIT_PHRASE,
                 headed=False,
                 interactive=False,
-                standing=load_standing(store, user_id, settings),
+                standing=standing,
                 company=str(application.get("company") or ""),
             )
         except RuntimeError as exc:
@@ -1446,11 +1644,19 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
         log_event("replan.finished", user_id=user_id, application_id=application_id, outcome="rejected", wrote=True)
         return "rejected"
     standing = load_standing(store, user_id, settings)
+    profile, standing, copilot = _overlay_copilot(store, user_id, profile, standing, application=application)
+    style = copilot.writing_style if copilot else ""
     destination = Path("data/tailored") / user_id / safe_id(application["job_id"] or application_id)
     resume_path = uploadable_resume(
         destination,
         application.get("resume_md") or "",
-        _original_pdf(store, user_id, settings),
+        _original_pdf(
+            store,
+            user_id,
+            settings,
+            storage_path=copilot.resume_path if copilot and copilot.resume_path else None,
+            filename=copilot.resume_filename if copilot else None,
+        ),
     )
     cover_path = _cover_file(destination, str(application.get("cover_note") or ""))
     plan, extra = _form_plan(
@@ -1475,6 +1681,8 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
         title=job.title,
         description=job.description,
         resume_text=str(application.get("resume_md") or ""),
+        standing=standing,
+        writing_style=style,
     )
     gap = _form_gap(plan, str(extra.get("form_source") or ""))
     challenge = plan.human_challenge or (extra.get("human_challenge") if isinstance(extra, dict) else None)

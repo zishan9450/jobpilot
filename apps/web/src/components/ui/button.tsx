@@ -7,11 +7,11 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: "bg-primary text-primary-foreground hover:bg-primary/90",
-        secondary: "bg-secondary text-secondary-foreground hover:bg-secondary/80",
-        outline: "border border-border bg-card hover:bg-secondary",
-        ghost: "hover:bg-secondary",
-        destructive: "bg-destructive text-destructive-foreground hover:bg-destructive/90",
+        default: "rounded-full bg-[#E53935] text-white hover:bg-[#C62828]",
+        secondary: "rounded-full bg-secondary text-secondary-foreground hover:bg-secondary/80",
+        outline: "rounded-full border border-[#E5E7EB] bg-white hover:bg-[#F8F9FD]",
+        ghost: "rounded-full hover:bg-secondary",
+        destructive: "rounded-full bg-[#E53935] text-white hover:bg-[#C62828]",
       },
       size: {
         default: "h-10 px-4",

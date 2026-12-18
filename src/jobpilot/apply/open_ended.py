@@ -119,6 +119,8 @@ def public_standing_text(standing: StandingAnswers | None) -> str:
         lines.append(f"Current company: {standing.current_company.strip()}")
     if standing.current_title.strip():
         lines.append(f"Current title: {standing.current_title.strip()}")
+    if standing.experience_summary.strip():
+        lines.append(f"Experience summary: {standing.experience_summary.strip()}")
     if standing.work_from_office_ok.strip():
         lines.append(f"Office attendance: {standing.work_from_office_ok.strip()}")
     for key, value in standing.links.items():
@@ -188,6 +190,7 @@ def fill_open_ended(
     standing: StandingAnswers | None,
     provider: Completer,
     allow: bool,
+    writing_style: str = "",
 ) -> None:
     """Replace required free-text gaps with a fact-locked draft. Mutates the plan."""
     corpus = profile_corpus(profile, resume_text, standing)
@@ -213,6 +216,7 @@ def fill_open_ended(
             description,
             options=list(field.options) if choice else None,
             multi=_is_multi(field.kind or ""),
+            writing_style=writing_style,
         )
         if draft is None:
             continue
@@ -269,6 +273,7 @@ def _ask(
     *,
     options: list[str] | None = None,
     multi: bool = False,
+    writing_style: str = "",
 ) -> tuple[str, float] | None:
     if options:
         listed = "\n".join(f"- {option}" for option in options)
@@ -282,6 +287,9 @@ def _ask(
         )
         if multi:
             system += ' For more than one option, separate them with " | ".'
+        style = _style_clause(writing_style)
+        if style:
+            system += " " + style
         user = (
             f"Question: {label}\n\n"
             f"Options:\n{listed}\n\n"
@@ -297,6 +305,9 @@ def _ask(
             "If the facts are not enough, return an empty answer. "
             'Reply as JSON: {"answer": "...", "confidence": 0.0}'
         )
+        style = _style_clause(writing_style)
+        if style:
+            system += " " + style
         user = (
             f"Question: {label}\n\n"
             f"Target role: {title} at {company}\n"
@@ -313,6 +324,12 @@ def _ask(
         _skip("empty", label)
         return None
     return parsed
+
+
+def _style_clause(style: str) -> str:
+    from jobpilot.copilot import writing_style_note
+
+    return writing_style_note(style)
 
 
 def _parse(raw: str) -> tuple[str, float] | None:

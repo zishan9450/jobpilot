@@ -109,7 +109,7 @@ export function QuestionInbox({ userId, questions }: { userId: string; questions
       {groups.map((group) => {
         const places = placesFor(group);
         return (
-          <li key={group.key} className="rounded-lg border border-border bg-card p-4">
+          <li key={group.key} className="rounded-2xl border border-[#E5E7EB] bg-white p-4 shadow-sm">
             {group.context ? (
               <p className="text-sm text-muted-foreground">Follow-up to: {group.context}</p>
             ) : null}

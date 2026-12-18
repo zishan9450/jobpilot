@@ -47,7 +47,7 @@ export default async function DashboardPage({
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="font-serif text-4xl">Hello{profile.full_name ? `, ${profile.full_name.split(" ")[0]}` : ""}</h1>
+          <h1 className="font-bold tracking-tight text-4xl">Hello{profile.full_name ? `, ${profile.full_name.split(" ")[0]}` : ""}</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             {prepared > 0 ? `${prepared} prepared application${prepared === 1 ? "" : "s"} waiting for you.` : "No packets waiting."}
           </p>
@@ -89,7 +89,7 @@ export default async function DashboardPage({
               <CardTitle className="text-base text-muted-foreground">{STATUS_LABEL[status]}</CardTitle>
             </CardHeader>
             <CardContent>
-              <p className="font-serif text-3xl">{counts.get(status) ?? 0}</p>
+              <p className="font-bold tracking-tight text-3xl">{counts.get(status) ?? 0}</p>
             </CardContent>
           </Card>
         ))}

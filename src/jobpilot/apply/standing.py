@@ -30,6 +30,15 @@ _SENSITIVE = re.compile(
     r"gender|race|ethnic|veteran|disability|pronoun|self-identify|demographic)"
 )
 _LINKEDIN = re.compile(r"(?i)\blinkedin\b")
+_NATIONALITY = re.compile(r"(?i)\bnationalit")
+_SUMMARY = re.compile(
+    r"(?i)\b(experience summary|about yourself|professional summary|"
+    r"tell us about your experience|brief summary of your experience)\b"
+)
+_CITY_Q = re.compile(r"(?i)\b(city|town)\b")
+_STATE_Q = re.compile(r"(?i)\b(state|province)\b")
+_POSTCODE = re.compile(r"(?i)\b(post\s*code|postal code|zip code|zipcode|pin code|pincode)\b")
+_COUNTRY_Q = re.compile(r"(?i)\b(country of residence|which country|country)\b")
 _GITHUB = re.compile(r"(?i)\b(github|git hub)\b")
 _PORTFOLIO = re.compile(r"(?i)\b(portfolio|personal site|website)\b")
 _NAUKRI = re.compile(r"(?i)\bnaukri\b")
@@ -62,6 +71,15 @@ class StandingAnswers:
     other_authorization: str = ""
     sponsorship: str = ""
     demographic: dict[str, str] = field(default_factory=dict)
+    nationality: str = ""
+    authorized_countries: str = ""
+    experience_summary: str = ""
+    no_linkedin: bool = False
+    city: str = ""
+    state: str = ""
+    postcode: str = ""
+    country: str = ""
+    extra_answers: dict[str, str] = field(default_factory=dict)
 
     def sensitive_payload(self) -> dict[str, object]:
         return {
@@ -168,6 +186,8 @@ def answer_for_label(
     if _TWITTER.search(label):
         return _link(standing, profile, "twitter", "x")
     if _LINKEDIN.search(label):
+        if standing.no_linkedin:
+            return "I don't use LinkedIn"
         return _link(standing, profile, "linkedin")
     if _GITHUB.search(label):
         return _link(standing, profile, "github")
@@ -197,6 +217,33 @@ def answer_for_label(
         if not amount:
             return None
         return f"{amount} {standing.ctc_currency}".strip()
+    extra = _extra_answer(standing, label)
+    if extra:
+        return extra
+    if _NATIONALITY.search(label):
+        return _blank(standing.nationality)
+    if _SUMMARY.search(label):
+        return _blank(standing.experience_summary)
+    if _POSTCODE.search(label):
+        return _blank(standing.postcode)
+    if _CITY_Q.search(label) and "location" not in label.casefold():
+        return _blank(standing.city)
+    if _STATE_Q.search(label):
+        return _blank(standing.state)
+    if _COUNTRY_Q.search(label) and "authorization" not in label.casefold():
+        return _blank(standing.country) or _blank(standing.authorized_countries)
+    return None
+
+
+def _extra_answer(standing: StandingAnswers, label: str) -> str | None:
+    folded = (label or "").casefold().strip()
+    if not folded or not standing.extra_answers:
+        return None
+    for key, value in standing.extra_answers.items():
+        needle = key.casefold().strip()
+        text = str(value).strip()
+        if needle and text and (needle == folded or (len(needle) >= 8 and needle in folded)):
+            return text
     return None
 
 

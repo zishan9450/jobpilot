@@ -3,35 +3,32 @@
 @tailwind utilities;
 
 :root {
-  --background: 40 33% 94%;
-  --foreground: 30 10% 10%;
-  --card: 40 45% 98%;
-  --card-foreground: 30 10% 10%;
-  --primary: 174 72% 20%;
-  --primary-foreground: 40 40% 97%;
-  --secondary: 36 28% 90%;
-  --secondary-foreground: 30 10% 14%;
-  --muted: 36 22% 90%;
-  --muted-foreground: 30 6% 38%;
-  --accent: 16 62% 44%;
-  --accent-foreground: 40 40% 98%;
-  --destructive: 4 72% 42%;
-  --destructive-foreground: 40 40% 98%;
-  --border: 34 22% 82%;
-  --input: 34 22% 82%;
-  --ring: 174 72% 20%;
-  --radius: 0.8rem;
+  --background: 228 60% 97%;
+  --foreground: 221 39% 11%;
+  --card: 0 0% 100%;
+  --card-foreground: 221 39% 11%;
+  --primary: 1 77% 55%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 228 40% 96%;
+  --secondary-foreground: 221 39% 11%;
+  --muted: 220 14% 96%;
+  --muted-foreground: 220 9% 46%;
+  --accent: 230 64% 38%;
+  --accent-foreground: 0 0% 100%;
+  --destructive: 1 77% 55%;
+  --destructive-foreground: 0 0% 100%;
+  --border: 220 13% 91%;
+  --input: 220 13% 91%;
+  --ring: 230 64% 38%;
+  --radius: 1rem;
 }
 
 body {
-  background:
-    radial-gradient(1200px 500px at 10% -10%, hsl(174 40% 88% / 0.7), transparent 55%),
-    radial-gradient(900px 400px at 110% 0%, hsl(16 60% 90% / 0.55), transparent 50%),
-    hsl(var(--background));
-  color: hsl(var(--foreground));
+  background: #f3f5fc;
+  color: #111827;
   min-height: 100vh;
 }
 
 ::selection {
-  background: hsl(174 72% 20% / 0.18);
+  background: rgb(35 56 160 / 0.16);
 }

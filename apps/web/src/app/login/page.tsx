@@ -48,26 +48,28 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-6">
-      <Link href="/" className="font-serif text-2xl">
-        Jobpilot
-      </Link>
-      <h1 className="mt-6 font-serif text-3xl">Sign in</h1>
-      <p className="mt-2 text-sm text-muted-foreground">
-        A magic link creates the account if you are new. Google works after the owner enables that provider.
-      </p>
-      <form onSubmit={sendLink} className="mt-6 space-y-3">
-        <Label htmlFor="email">Email</Label>
-        <Input id="email" type="email" required value={email} onChange={(event) => setEmail(event.target.value)} />
-        <Button type="submit" disabled={pending} className="w-full">
-          {pending ? "Sending…" : "Email me a link"}
+    <div className="flex min-h-screen items-center justify-center bg-[#F3F5FC] px-6">
+      <div className="w-full max-w-md rounded-2xl border border-[#E5E7EB] bg-white p-8 shadow-sm">
+        <Link href="/" className="text-sm font-extrabold tracking-[0.16em]">
+          JOBPILOT
+        </Link>
+        <h1 className="mt-6 text-3xl font-bold tracking-tight">Sign in</h1>
+        <p className="mt-2 text-sm text-[#6B7280]">
+          A magic link creates the account if you are new. Google works after the owner enables that provider.
+        </p>
+        <form onSubmit={sendLink} className="mt-6 space-y-3">
+          <Label htmlFor="email">Email</Label>
+          <Input id="email" type="email" required value={email} onChange={(event) => setEmail(event.target.value)} />
+          <Button type="submit" disabled={pending} className="w-full">
+            {pending ? "Sending…" : "Email me a link"}
+          </Button>
+        </form>
+        <Button type="button" variant="outline" className="mt-3 w-full" onClick={google}>
+          Continue with Google
         </Button>
-      </form>
-      <Button type="button" variant="outline" className="mt-3 w-full" onClick={google}>
-        Continue with Google
-      </Button>
-      {message ? <p className="mt-4 text-sm">{message}</p> : null}
-      {error ? <p className="mt-4 text-sm text-destructive">{error}</p> : null}
+        {message ? <p className="mt-4 text-sm">{message}</p> : null}
+        {error ? <p className="mt-4 text-sm text-[#E53935]">{error}</p> : null}
+      </div>
     </div>
   );
 }

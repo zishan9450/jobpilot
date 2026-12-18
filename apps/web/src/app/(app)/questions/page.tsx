@@ -18,7 +18,7 @@ export default async function QuestionsPage() {
     .order("created_at", { ascending: true });
   return (
     <div className="mx-auto max-w-2xl">
-      <h1 className="font-serif text-4xl">Questions for you</h1>
+      <h1 className="font-bold tracking-tight text-4xl">Questions for you</h1>
       <p className="mt-2 text-sm text-muted-foreground">
         Answer once. The same question across roles is shown together, and that answer is reused the next time it is asked.
       </p>

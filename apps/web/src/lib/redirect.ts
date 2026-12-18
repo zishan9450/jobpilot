@@ -1,4 +1,4 @@
-const FALLBACK = "/dashboard";
+const FALLBACK = "/copilots";
 
 function isSameSitePath(value: string): boolean {
   if (!value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\")) return false;
