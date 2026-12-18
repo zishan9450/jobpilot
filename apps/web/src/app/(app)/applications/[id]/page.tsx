@@ -24,11 +24,11 @@ export default async function ApplicationPage({ params }: { params: Promise<{ id
   return (
     <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
       <div>
-        <Link href="/tracker" className="text-sm text-muted-foreground">
-          Back to tracker
+        <Link href="/applications" className="text-sm text-[#6B7280]">
+          Back to applications
         </Link>
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <h1 className="font-serif text-4xl">{data.title}</h1>
+          <h1 className="font-bold tracking-tight text-4xl">{data.title}</h1>
           <Badge>{STATUS_LABEL[data.status] ?? data.status}</Badge>
         </div>
         <p className="mt-1 text-sm text-muted-foreground">
@@ -40,7 +40,7 @@ export default async function ApplicationPage({ params }: { params: Promise<{ id
         </div>
       </div>
       <aside>
-        <h2 className="font-serif text-xl">History</h2>
+        <h2 className="font-bold tracking-tight text-xl">History</h2>
         <ol className="mt-3 space-y-3 text-sm">
           {(events ?? []).map((event) => (
             <li key={event.id}>

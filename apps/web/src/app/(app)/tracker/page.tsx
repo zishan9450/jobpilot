@@ -14,7 +14,7 @@ export default async function TrackerPage() {
     .order("updated_at", { ascending: false });
   return (
     <div>
-      <h1 className="font-serif text-4xl">Tracker</h1>
+      <h1 className="font-bold tracking-tight text-4xl">Tracker</h1>
       <p className="mt-2 text-sm text-muted-foreground">Move a card when you hear back. The worker is the only one that can mark a pipeline application submitted.</p>
       <div className="mt-6">
         <TrackerBoard userId={user.id} cards={(data ?? []) as TrackerCard[]} />

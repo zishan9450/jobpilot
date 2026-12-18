@@ -338,9 +338,10 @@ class Store:
             select
               (select max(updated_at) from preferences where user_id = %s) as prefs_at,
               (select max(updated_at) from profile_facts where user_id = %s and locked) as facts_at,
+              (select max(updated_at) from copilots where user_id = %s) as copilots_at,
               (select max(scored_at) from user_job_matches where user_id = %s) as scored_at
             """,
-            (user_id, user_id, user_id),
+            (user_id, user_id, user_id, user_id),
         ).fetchone()
         if row is None or row["scored_at"] is None:
             return False
@@ -348,16 +349,26 @@ class Store:
         return bool(
             (row["prefs_at"] is not None and row["prefs_at"] > latest)
             or (row["facts_at"] is not None and row["facts_at"] > latest)
+            or (row["copilots_at"] is not None and row["copilots_at"] > latest)
         )
 
-    def upsert_match(self, user_id: str, record: Any) -> None:
+    def upsert_match(
+        self,
+        user_id: str,
+        record: Any,
+        *,
+        copilot_id: str | None = None,
+        set_copilot: bool = False,
+    ) -> None:
         self.conn.execute(
             """
             insert into user_job_matches (
               user_id, job_id, prefilter_score, embedding_score, llm_score, final_score,
-              label, reasons, dealbreakers, matched_skills, model, llm_error, status, scored_at
+              label, reasons, dealbreakers, matched_skills, model, llm_error, status, scored_at,
+              copilot_id
             ) values (
-              %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'matched', clock_timestamp()
+              %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'matched', clock_timestamp(),
+              %s
             )
             on conflict (user_id, job_id) do update set
               prefilter_score = excluded.prefilter_score,
@@ -370,7 +381,8 @@ class Store:
               matched_skills = excluded.matched_skills,
               model = excluded.model,
               llm_error = excluded.llm_error,
-              scored_at = clock_timestamp()
+              scored_at = clock_timestamp(),
+              copilot_id = case when %s then excluded.copilot_id else user_job_matches.copilot_id end
             where user_job_matches.status <> 'dismissed'
             """,
             (
@@ -386,6 +398,8 @@ class Store:
                 Json(record.matched_skills),
                 record.model,
                 record.llm_error,
+                copilot_id,
+                set_copilot,
             ),
         )
 
@@ -469,6 +483,7 @@ class Store:
         used_fallback: bool,
         bullet_ids: list[str],
         review: dict[str, Any],
+        copilot_id: str | None = None,
     ) -> str:
         self.actor()
         row = self.conn.execute(
@@ -476,11 +491,11 @@ class Store:
             insert into applications (
               user_id, job_id, company, title, url, status, ats, notes,
               resume_md, cover_note, summary, validation_ok, violations, rejected_drafts,
-              used_fallback, bullet_ids, review, source
+              used_fallback, bullet_ids, review, source, copilot_id
             ) values (
               %s, %s, %s, %s, %s, %s, %s, %s,
               %s, %s, %s, %s, %s, %s,
-              %s, %s, %s, 'pipeline'
+              %s, %s, %s, 'pipeline', %s
             )
             on conflict (user_id, job_id) do update set
               company = excluded.company,
@@ -497,7 +512,8 @@ class Store:
               rejected_drafts = excluded.rejected_drafts,
               used_fallback = excluded.used_fallback,
               bullet_ids = excluded.bullet_ids,
-              review = excluded.review
+              review = excluded.review,
+              copilot_id = coalesce(excluded.copilot_id, applications.copilot_id)
             where applications.status in ('matched', 'prepared')
             returning id
             """,
@@ -519,6 +535,7 @@ class Store:
                 used_fallback,
                 Json(bullet_ids),
                 Json(review),
+                copilot_id,
             ),
         ).fetchone()
         if row is None:
@@ -600,6 +617,44 @@ class Store:
             "update profiles set onboarding_step = 'facts' where user_id = %s and onboarding_step = 'resume'",
             (user_id,),
         )
+
+    def copilot_count(self, user_id: str) -> int:
+        row = self.conn.execute(
+            "select count(*) as n from copilots where user_id = %s",
+            (user_id,),
+        ).fetchone()
+        return int(row["n"] if row else 0)
+
+    def active_copilots(self, user_id: str) -> list[dict[str, Any]]:
+        return list(
+            self.conn.execute(
+                """
+                select * from copilots
+                where user_id = %s and status = 'active'
+                order by created_at
+                """,
+                (user_id,),
+            ).fetchall()
+        )
+
+    def load_copilot(self, user_id: str, copilot_id: str) -> dict[str, Any] | None:
+        return self.conn.execute(
+            "select * from copilots where user_id = %s and id = %s",
+            (user_id, copilot_id),
+        ).fetchone()
+
+    def match_copilot_id(self, user_id: str, job_id: str) -> str | None:
+        row = self.conn.execute(
+            """
+            select copilot_id::text as copilot_id
+            from user_job_matches
+            where user_id = %s and job_id = %s
+            """,
+            (user_id, job_id),
+        ).fetchone()
+        if row is None or not row["copilot_id"]:
+            return None
+        return str(row["copilot_id"])
 
     def primary_resume(self, user_id: str) -> dict[str, Any] | None:
         return self.conn.execute(

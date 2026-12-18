@@ -29,7 +29,7 @@ export default async function MatchesPage() {
   const rows = (data ?? []) as unknown as MatchRow[];
   return (
     <div>
-      <h1 className="font-serif text-4xl">Matches</h1>
+      <h1 className="font-bold tracking-tight text-4xl">Matches</h1>
       <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
         Scores start with a local keyword and embedding check. A model is used only for the shortlist, and only while you are under quota.
       </p>
