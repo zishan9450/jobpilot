@@ -73,7 +73,10 @@ def plan_reevaluations(rows: list[dict[str, Any]], now: datetime) -> list[EvalPl
             in_flight=bool(row.get("in_flight")),
         ):
             continue
-        attempt = attempts + 1
+        # attempts is the count since the profile, settings, or saved answers
+        # changed, so that cap can start over. sequence keeps the key unique.
+        sequence = row.get("sequence")
+        attempt = int(attempts if sequence is None else sequence) + 1
         application_id = str(row["id"])
         plans.append(
             EvalPlan(
