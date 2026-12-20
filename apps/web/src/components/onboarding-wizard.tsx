@@ -85,6 +85,7 @@ export function OnboardingWizard({
   const [exclude, setExclude] = useState("");
   const [cap, setCap] = useState(5);
   const [autoApply, setAutoApply] = useState(false);
+  const [autoSubmit, setAutoSubmit] = useState(false);
 
   useEffect(() => {
     if (!resumeId || phase !== "resume") return;
@@ -222,6 +223,7 @@ export function OnboardingWizard({
       exclude_companies: splitList(exclude),
       daily_application_cap: cap,
       auto_apply: autoApply,
+      auto_submit: autoSubmit,
       max_years_required: null,
       min_score: 0.28,
       notify_email: true,
@@ -246,6 +248,7 @@ export function OnboardingWizard({
           exclude_companies: parsed.data.exclude_companies,
           daily_application_cap: parsed.data.daily_application_cap,
           auto_apply: parsed.data.auto_apply,
+          auto_submit: parsed.data.auto_submit,
           min_score: parsed.data.min_score,
         })
         .eq("user_id", userId);
@@ -345,7 +348,8 @@ export function OnboardingWizard({
       {phase === "preferences" ? (
         <section className="mt-6 space-y-4">
           <p className="text-sm text-muted-foreground">
-            Auto-apply stays off until you tick it. Live submission is off by default, so a tick only queues a dry run for you to review. It does not send an application.
+            Auto-prepare stays off until you tick it. Auto-submit is a separate choice: it sets your first copilot to Full Auto-Apply or Manual Review.
+            Live submission still needs the worker switch, daily cap, and the other safety checks.
           </p>
           <div>
             <Label>Target titles</Label>
@@ -409,6 +413,33 @@ export function OnboardingWizard({
             <input type="checkbox" checked={autoApply} onChange={(event) => setAutoApply(event.target.checked)} />
             Auto-prepare dry runs up to the daily cap (does not submit)
           </label>
+          <fieldset className="space-y-2">
+            <legend className="text-sm font-medium">How should your first copilot apply?</legend>
+            <label className="flex items-start gap-2 text-sm">
+              <input
+                type="radio"
+                name="apply_mode"
+                className="mt-1"
+                checked={!autoSubmit}
+                onChange={() => setAutoSubmit(false)}
+              />
+              <span>
+                <span className="font-medium">Auto-Save & Manual Review.</span> Prepare applications for you to approve. This is the default.
+              </span>
+            </label>
+            <label className="flex items-start gap-2 text-sm">
+              <input
+                type="radio"
+                name="apply_mode"
+                className="mt-1"
+                checked={autoSubmit}
+                onChange={() => setAutoSubmit(true)}
+              />
+              <span>
+                <span className="font-medium">Full Auto-Apply.</span> Turn on Auto-submit and seed the default copilot in full auto.
+              </span>
+            </label>
+          </fieldset>
           <Button type="button" disabled={pending} onClick={() => void savePreferences()}>
             Save and find matches
           </Button>

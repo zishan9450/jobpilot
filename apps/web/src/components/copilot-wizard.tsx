@@ -4,6 +4,7 @@ import { ChevronDown, ChevronUp, Lightbulb, Pencil } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FieldLabel, Pill, TagInput, Toggle } from "@/components/copilot-controls";
+import { autoSubmitFromCopilots } from "@/lib/apply-mode";
 import { enqueueWork } from "@/lib/enqueue";
 import {
   JOB_TYPES,
@@ -138,6 +139,11 @@ export function CopilotWizard({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(standingPayload(current.screening, existingStanding, standingLoaded.current)),
     }).catch(() => undefined);
+    const { data: modeRows } = await supabase.from("copilots").select("status, apply_mode").eq("user_id", userId);
+    await supabase
+      .from("preferences")
+      .update({ auto_submit: autoSubmitFromCopilots(modeRows ?? []) })
+      .eq("user_id", userId);
     return id;
   }
 

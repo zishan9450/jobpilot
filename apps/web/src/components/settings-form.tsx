@@ -5,6 +5,12 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  applyModeFromAutoSubmit,
+  copilotsOutOfSync,
+  modeLabelFor,
+  type CopilotModeRow,
+} from "@/lib/apply-mode";
 import { enqueueEvaluations, enqueueWork } from "@/lib/enqueue";
 import { createClient } from "@/lib/supabase/client";
 import { minuteKey } from "@/lib/utils";
@@ -14,8 +20,10 @@ export function SettingsForm({
   userId,
   preferences,
   notifyEmail,
+  copilots = [],
 }: {
   userId: string;
+  copilots?: CopilotModeRow[];
   preferences: {
     titles: string[];
     locations: string[];
@@ -66,6 +74,7 @@ export function SettingsForm({
   const [confirmDelete, setConfirmDelete] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const mismatched = copilotsOutOfSync(autoSubmit, copilots);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -139,8 +148,15 @@ export function SettingsForm({
       })
       .eq("user_id", userId);
     const profile = await supabase.from("profiles").update({ notify_email: notify }).eq("user_id", userId);
-    if (prefs.error || profile.error) setError(prefs.error?.message ?? profile.error?.message ?? "Save failed");
-    else {
+    const applyMode = applyModeFromAutoSubmit(parsed.data.auto_submit);
+    const shouldSyncCopilots =
+      parsed.data.auto_submit !== preferences.auto_submit || copilotsOutOfSync(parsed.data.auto_submit, copilots).length > 0;
+    const copilotSync = shouldSyncCopilots
+      ? await supabase.from("copilots").update({ apply_mode: applyMode }).eq("user_id", userId)
+      : { error: null };
+    if (prefs.error || profile.error || copilotSync.error) {
+      setError(prefs.error?.message ?? profile.error?.message ?? copilotSync.error?.message ?? "Save failed");
+    } else {
       try {
         await Promise.all([
           enqueueWork("refresh", { rescore: true }, minuteKey("rescore", userId)),
@@ -248,6 +264,30 @@ export function SettingsForm({
           <input type="checkbox" checked={autoSubmit} onChange={(event) => setAutoSubmit(event.target.checked)} />
           Auto-submit when every gate passes
         </label>
+        <p className="text-sm text-muted-foreground">
+          Saving Auto-submit also sets each copilot to {autoSubmit ? "Full Auto-Apply" : "Auto-Save & Manual Review"}.
+          The worker follows the copilot apply mode, so this toggle and those copilots stay aligned.
+        </p>
+        {copilots.length ? (
+          <ul className="space-y-1 text-sm">
+            {copilots.map((copilot) => (
+              <li key={copilot.id ?? copilot.name} className="flex flex-wrap justify-between gap-2 rounded-xl bg-[#F8F9FD] px-3 py-2">
+                <span>{copilot.name || "Copilot"}</span>
+                <span className="text-[#6B7280]">
+                  {copilot.status} · {modeLabelFor(copilot.apply_mode)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-sm text-muted-foreground">No copilots yet. Onboarding creates one from this Auto-submit choice.</p>
+        )}
+        {mismatched.length ? (
+          <p className="text-sm text-[#E53935]">
+            Auto-submit is {autoSubmit ? "on" : "off"}, but {mismatched.length} active copilot
+            {mismatched.length === 1 ? " is" : "s are"} still in a different apply mode. Save to sync them.
+          </p>
+        ) : null}
         <Label>Auto-submit matches</Label>
         <select
           className="mt-1 h-10 w-full rounded-md border border-input bg-card px-3 text-sm"

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from jobpilot.models import JobPosting
 from jobpilot.profile import Profile
 from jobpilot.tailor.assemble import assemble_resume, deterministic_cover, deterministic_summary
-from jobpilot.tailor.facts import ProseContext, audit_resume, validate_prose
+from jobpilot.tailor.facts import ProseContext, audit_resume, unknown_resume_skills, validate_prose
 from jobpilot.tailor.pipeline import tailor_job
 
 
@@ -114,6 +116,69 @@ class _GoodModel:
             "A relevant example from my profile: Cut nightly ETL from 4 hours to 45 minutes "
             'for the analytics warehouse."}'
         )
+
+
+def _with_skills(profile: Profile, *skills: str) -> Profile:
+    return replace(profile, skills=skills)
+
+
+def test_skills_with_commas_parentheses_and_slashes_pass_the_lock(profile: Profile) -> None:
+    locked = _with_skills(
+        profile,
+        "Python",
+        "Stripe (Connect, Checkout)",
+        "CI/CD",
+        "Node.js",
+        "C++",
+    )
+    resume = assemble_resume(locked, deterministic_summary(locked))
+    assert "Stripe (Connect, Checkout)" in resume
+    assert audit_resume(resume, locked) == []
+    assert unknown_resume_skills("Python, Stripe (Connect, Checkout), CI/CD", locked.skills) == []
+
+
+def test_comma_skill_case_and_whitespace_still_match(profile: Profile) -> None:
+    locked = _with_skills(profile, "Stripe (Connect, Checkout)", "Python")
+    resume = assemble_resume(locked, "Data Engineer using Python.")
+    loosened = resume.replace(
+        "Stripe (Connect, Checkout), Python",
+        "  stripe  (Connect,  Checkout) , python  ",
+    )
+    assert audit_resume(loosened, locked) == []
+    assert unknown_resume_skills("STRIPE (CONNECT, CHECKOUT)", locked.skills) == []
+
+
+def test_mixed_valid_and_fabricated_skills_are_rejected(profile: Profile) -> None:
+    locked = _with_skills(profile, "Python", "Stripe (Connect, Checkout)", "SQL")
+    resume = assemble_resume(locked, deterministic_summary(locked))
+    tampered = resume.replace(
+        "Python, Stripe (Connect, Checkout), SQL",
+        "Python, Stripe (Connect, Checkout), Kubernetes, SQL",
+    )
+    violations = audit_resume(tampered, locked)
+    assert any(item.text == "Kubernetes" for item in violations)
+    assert unknown_resume_skills(
+        "Python, Stripe (Connect, Checkout), Kubernetes, SQL",
+        locked.skills,
+    ) == ["Kubernetes"]
+    fragments = unknown_resume_skills("Python, Fake (Bar, Baz)", locked.skills)
+    assert fragments
+    assert all(item not in locked.skills for item in fragments)
+
+
+def test_partial_skill_names_are_not_treated_as_known(profile: Profile) -> None:
+    locked = _with_skills(profile, "Java", "C")
+    assert unknown_resume_skills("JavaScript, C++", locked.skills) == ["JavaScript", "C++"]
+
+
+def test_tailor_keeps_a_resume_whose_skills_contain_commas(profile: Profile, tmp_path) -> None:
+    locked = _with_skills(profile, *profile.skills, "Stripe (Connect, Checkout)")
+    record = tailor_job(locked, _job(), output_dir=tmp_path, provider=None, strict=False)
+    assert record is not None
+    assert record.validation_ok
+    assert record.resume_md
+    assert "Stripe (Connect, Checkout)" in record.resume_md
+    assert audit_resume(record.resume_md, locked) == []
 
 
 def test_grounded_draft_is_kept(profile: Profile, tmp_path) -> None:

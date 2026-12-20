@@ -382,10 +382,8 @@ def audit_resume(
 
     skill_body = sections.get("skills", "")
     if skill_body:
-        for part in skill_body.split(","):
-            skill = part.strip()
-            if skill and skill not in profile.skills:
-                violations.append(Violation("title", skill, "skill is not in the locked profile"))
+        for skill in unknown_resume_skills(skill_body, profile.skills):
+            violations.append(Violation("title", skill, "skill is not in the locked profile"))
 
     for project in profile.projects:
         header = f"### {project.name}"
@@ -412,6 +410,71 @@ def audit_resume(
                         Violation("company", f"{title} — {company}", "header is not a profile role, project, or school")
                     )
     return _dedupe(violations)
+
+
+_SKILL_TOKEN_CHAR = re.compile(r"[A-Za-z0-9+#./_-]")
+_SKILL_SEPARATORS = frozenset(" \t\r\n,;•·")
+
+
+def _normalize_skill(value: str) -> str:
+    return " ".join(value.split())
+
+
+def _skill_pattern(skill: str) -> re.Pattern[str]:
+    parts = [re.escape(part) for part in _normalize_skill(skill).split(" ") if part]
+    return re.compile(r"\s+".join(parts), re.IGNORECASE)
+
+
+def _token_continues(text: str, index: int) -> bool:
+    return 0 <= index < len(text) and _SKILL_TOKEN_CHAR.match(text[index]) is not None
+
+
+def unknown_resume_skills(skill_body: str, known_skills: tuple[str, ...] | list[str]) -> list[str]:
+    """Skills listed on a resume that are not in the locked profile.
+
+    The assembled skills line is joined with commas, so a skill that itself
+    contains a comma, parenthesis, or slash has to be matched as a whole
+    instead of being split on every comma.
+    """
+    known = [_normalize_skill(skill) for skill in known_skills if _normalize_skill(skill)]
+    known.sort(key=len, reverse=True)
+    patterns = [(skill, _skill_pattern(skill)) for skill in known]
+    unknown: list[str] = []
+    index = 0
+    text = skill_body or ""
+    while index < len(text):
+        while index < len(text) and text[index] in _SKILL_SEPARATORS:
+            index += 1
+        if index >= len(text):
+            break
+        if text[index] in "-*":
+            index += 1
+            continue
+        matched_end: int | None = None
+        for skill, pattern in patterns:
+            found = pattern.match(text, index)
+            if found is None:
+                continue
+            end = found.end()
+            starts_token = _SKILL_TOKEN_CHAR.match(skill[0]) is not None
+            ends_token = _SKILL_TOKEN_CHAR.match(skill[-1]) is not None
+            if starts_token and _token_continues(text, index - 1):
+                continue
+            if ends_token and _token_continues(text, end):
+                continue
+            matched_end = end
+            break
+        if matched_end is not None:
+            index = matched_end
+            continue
+        end = index
+        while end < len(text) and text[end] not in ",;\n":
+            end += 1
+        fragment = text[index:end].strip(" \t-*")
+        if fragment:
+            unknown.append(fragment)
+        index = end if end > index else index + 1
+    return unknown
 
 
 def _sections(markdown: str) -> dict[str, str]:
