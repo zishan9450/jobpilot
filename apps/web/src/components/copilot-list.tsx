@@ -4,6 +4,7 @@ import { Copy, Pause, Pencil, Play, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { autoSubmitFromCopilots } from "@/lib/apply-mode";
 import { modeLabel, statusLabel, toRow, type CopilotDraft } from "@/lib/copilots";
 import { createClient } from "@/lib/supabase/client";
 
@@ -25,6 +26,14 @@ export function CopilotList({ userId, copilots }: { userId: string; copilots: Co
     return [{ ...copilot, status }];
   });
 
+  async function syncAutoSubmit(supabase: ReturnType<typeof createClient>) {
+    const { data } = await supabase.from("copilots").select("status, apply_mode").eq("user_id", userId);
+    await supabase
+      .from("preferences")
+      .update({ auto_submit: autoSubmitFromCopilots((data ?? []) as { status: string; apply_mode: string }[]) })
+      .eq("user_id", userId);
+  }
+
   async function setStatus(copilot: CopilotCard, status: CopilotCard["status"]) {
     setPending(copilot.id);
     setError(null);
@@ -32,6 +41,7 @@ export function CopilotList({ userId, copilots }: { userId: string; copilots: Co
     setStatuses((current) => ({ ...current, [copilot.id]: status }));
     const supabase = createClient();
     const { error: updateError } = await supabase.from("copilots").update({ status }).eq("id", copilot.id);
+    if (!updateError) await syncAutoSubmit(supabase);
     setPending(null);
     if (updateError) {
       setStatuses((current) => {
@@ -64,6 +74,7 @@ export function CopilotList({ userId, copilots }: { userId: string; copilots: Co
     setHidden((current) => (current.includes(copilot.id) ? current : [...current, copilot.id]));
     const supabase = createClient();
     const { error: deleteError } = await supabase.from("copilots").delete().eq("id", copilot.id);
+    if (!deleteError) await syncAutoSubmit(supabase);
     setPending(null);
     if (deleteError) {
       setHidden((current) => current.filter((id) => id !== copilot.id));

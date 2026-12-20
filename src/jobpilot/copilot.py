@@ -310,6 +310,16 @@ def should_auto_submit(apply_mode: str | None, preference_auto_submit: bool) -> 
     return apply_mode == "full_auto"
 
 
+def apply_mode_for_auto_submit(auto_submit: bool) -> str:
+    """Settings Auto-submit maps onto the copilot apply mode the worker reads."""
+    return "full_auto" if auto_submit else "manual_review"
+
+
+def auto_submit_for_apply_modes(apply_modes: list[str] | tuple[str, ...]) -> bool:
+    """Account Auto-submit is on when any attached copilot is in full auto."""
+    return any(mode == "full_auto" for mode in apply_modes)
+
+
 def writing_style_note(style: str) -> str:
     text = " ".join((style or "").split())
     if not text:

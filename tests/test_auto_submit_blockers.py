@@ -95,6 +95,20 @@ def test_maybe_auto_apply_requeues_a_finished_submit_and_skips_a_submitted_appli
     assert len(store.enqueued) == skipped
 
 
+def test_manual_review_copilot_blocks_auto_submit_even_when_settings_are_on() -> None:
+    store = _CopilotApplyStore(apply_mode="manual_review")
+    settings = SimpleNamespace(allow_live_submit=True)
+    _maybe_auto_apply(store, "user-1", "app-1", settings)  # type: ignore[arg-type]
+    assert [item[2] for item in store.enqueued] == ["dry-run"]
+
+
+def test_full_auto_copilot_queues_submit_when_gates_pass() -> None:
+    store = _CopilotApplyStore(apply_mode="full_auto")
+    settings = SimpleNamespace(allow_live_submit=True)
+    _maybe_auto_apply(store, "user-1", "app-1", settings)  # type: ignore[arg-type]
+    assert any(item[2] == "submit" for item in store.enqueued)
+
+
 def test_run_apply_refuses_a_second_submit() -> None:
     store = _ClosedStore(status="submitted")
     result = run_apply(store, "user-1", "app-1", SimpleNamespace(), mode="submit")  # type: ignore[arg-type]
@@ -369,6 +383,53 @@ def test_closed_posting_detection_and_prepare_does_not_ask_for_a_resume() -> Non
     assert store.saved["review"]["closed"] is True
 
 
+def test_prepare_logs_when_the_tailored_resume_is_rejected(monkeypatch, caplog) -> None:
+    from jobpilot.models import TailorRecord
+
+    caplog.set_level(logging.INFO, logger="jobpilot.worker")
+
+    def rejected(*_args, **_kwargs):
+        return TailorRecord(
+            job_id="greenhouse:databricks:1",
+            resume_md="",
+            cover_note="",
+            summary="",
+            validation_ok=False,
+            violations=[{"kind": "title", "text": "Stripe (Connect", "detail": "skill is not in the locked profile"}],
+            rejected_drafts=[],
+            used_fallback=True,
+            bullet_ids=[],
+            resume_path="",
+            cover_path="",
+        )
+
+    monkeypatch.setattr("jobpilot.worker.pipeline.tailor_job", rejected)
+    store = _PrepareStore()
+    application_id = prepare_application(
+        store,  # type: ignore[arg-type]
+        "user-1",
+        _job(),
+        SimpleNamespace(),  # type: ignore[arg-type]
+        html="<form>Apply</form>",
+    )
+    assert application_id is None
+    events = []
+    for record in caplog.records:
+        if record.name != "jobpilot.worker":
+            continue
+        try:
+            payload = json.loads(record.message)
+        except json.JSONDecodeError:
+            continue
+        events.append(payload)
+    rejected_events = [item for item in events if item.get("event") == "prepare.resume_rejected"]
+    assert rejected_events
+    assert rejected_events[0]["user_id"] == "user-1"
+    assert rejected_events[0]["job_id"] == "greenhouse:databricks:1"
+    assert rejected_events[0]["validation_ok"] is False
+    assert rejected_events[0]["violation_count"] == 1
+
+
 def test_prepare_closes_an_application_already_parked_in_needs_you() -> None:
     store = _NeedsYouStore()
     application_id = prepare_application(
@@ -543,6 +604,32 @@ class _ApplyStore:
         self.enqueued.append((key, active_only, str(payload.get("mode"))))
 
 
+class _CopilotApplyStore(_ApplyStore):
+    def __init__(self, apply_mode: str) -> None:
+        super().__init__()
+        self.apply_mode = apply_mode
+        self.holds: list[str] = []
+
+    def get_application(self, user_id: str, application_id: str) -> dict[str, object]:
+        row = super().get_application(user_id, application_id)
+        row["copilot_id"] = "copilot-1"
+        return row
+
+    def load_copilot(self, user_id: str, copilot_id: str) -> dict[str, object]:
+        return {
+            "id": copilot_id,
+            "user_id": user_id,
+            "status": "active",
+            "apply_mode": self.apply_mode,
+            "daily_application_cap": 20,
+            "job_match_enabled": True,
+            "match_level": "high",
+        }
+
+    def record_apply(self, *args: object, **kwargs: object) -> None:
+        self.holds.append(str(kwargs.get("notes") or ""))
+
+
 class _SaveStore:
     def __init__(self) -> None:
         self.saved: dict[str, object] = {}
@@ -553,6 +640,14 @@ class _SaveStore:
     def save_application(self, user_id: str, job: JobPosting, **kwargs: object) -> str:
         self.saved = kwargs
         return "saved-1"
+
+
+class _PrepareStore(_SaveStore):
+    def answers(self, user_id: str) -> list[tuple[str, str, list[str]]]:
+        return []
+
+    def standing_row(self, user_id: str) -> None:
+        return None
 
 
 class _NeedsYouStore(_SaveStore):

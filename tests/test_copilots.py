@@ -6,8 +6,10 @@ from jobpilot.apply.open_ended import fill_open_ended
 from jobpilot.apply.standing import StandingAnswers, answer_for_label
 from jobpilot.copilot import (
     Copilot,
+    apply_mode_for_auto_submit,
     apply_screening,
     assign_jobs,
+    auto_submit_for_apply_modes,
     choose_copilot,
     expand_titles,
     job_matches_copilot,
@@ -138,6 +140,13 @@ def test_modes_and_cross_copilot_dedupe() -> None:
     assert should_auto_submit(None, False) is False
     assert should_auto_submit("full_auto", False) is True
     assert should_auto_submit("manual_review", True) is False
+    assert apply_mode_for_auto_submit(True) == "full_auto"
+    assert apply_mode_for_auto_submit(False) == "manual_review"
+    assert auto_submit_for_apply_modes(["manual_review", "full_auto"]) is True
+    assert auto_submit_for_apply_modes(["manual_review"]) is False
+    synced = apply_mode_for_auto_submit(True)
+    assert should_auto_submit(synced, True) is True
+    assert should_auto_submit(apply_mode_for_auto_submit(False), True) is False
     first = _copilot(id="a", job_titles=("Data Engineer",), created_at="2026-01-01")
     second = _copilot(id="b", job_titles=("Data Engineer", "Analytics Engineer"), created_at="2026-01-02")
     job = _job()

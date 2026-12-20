@@ -761,6 +761,16 @@ def prepare_application(
         profile, job, output_dir=output, provider=provider, strict=False, writing_style=style
     )
     if record is None or not record.resume_md:
+        log_event(
+            "prepare.resume_rejected",
+            user_id=user_id,
+            job_id=job.id,
+            reason="tailored resume empty or rejected",
+            validation_ok=bool(record.validation_ok) if record is not None else False,
+            used_fallback=bool(record.used_fallback) if record is not None else False,
+            violation_count=len(record.violations) if record is not None else 0,
+            violations=(record.violations[:8] if record is not None else []),
+        )
         return None
     if copilot and copilot.cover_letter_mode == "generic":
         generic = _generic_cover_text(store, user_id, settings, copilot)

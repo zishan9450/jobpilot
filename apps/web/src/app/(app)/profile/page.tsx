@@ -15,9 +15,10 @@ export default async function ProfilePage() {
         )
         .single(),
       supabase.from("resumes").select("id, filename, is_primary, created_at").order("created_at", { ascending: false }),
+      supabase.from("copilots").select("id, name, status, apply_mode").order("created_at", { ascending: true }),
     ]),
   );
-  const [{ data: profile }, { data: preferences }, { data: resumes }] = result;
+  const [{ data: profile }, { data: preferences }, { data: resumes }, { data: copilots }] = result;
   return (
     <div className="mx-auto max-w-2xl space-y-6">
       <div>
@@ -78,6 +79,12 @@ export default async function ProfilePage() {
             min_score: Number(preferences?.min_score ?? 0.28),
             prepare_min_score: Number(preferences?.prepare_min_score ?? 0.5),
           }}
+          copilots={(copilots ?? []).map((copilot) => ({
+            id: String(copilot.id),
+            name: String(copilot.name ?? ""),
+            status: String(copilot.status ?? "draft"),
+            apply_mode: String(copilot.apply_mode ?? "manual_review"),
+          }))}
         />
       </section>
     </div>
