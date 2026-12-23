@@ -26,12 +26,13 @@ Build these when phase 1 has real users and the approval loop is trusted. Each i
 
 ### Chrome extension autofill
 
-The application page for many ATSs is a logged-in session in the user's browser. A extension should:
+The application page for many ATSs is a logged-in session in the user's browser. The unpacked Manifest V3 extension in `extension/` should:
 
-- Authenticate with the same Supabase session (the phase 1 route `GET /api/extension/profile` already returns locked facts and the answer bank for the signed-in user).
-- Fill Greenhouse, Lever, Ashby, Workday, and other forms locally.
+- Authenticate with a hashed extension token, or with the signed-in web session on `/api/extension/*`.
+- Fill Greenhouse, Lever, and Ashby forms locally, including the tailored resume PDF.
 - Never send the page's password fields anywhere. The content script skips `input[type=password]`.
-- Post the outcome back as a manual or submitted application through the existing tracker tables, under the user's JWT.
+- Leave CAPTCHA and the employer Submit button to the person. JobPilot does not bypass either.
+- Post the outcome back through `POST /api/extension/applications/[id]/complete`.
 
 The worker stays responsible for boards it can reach without a personal login. The extension is responsible for everything else. That split is why Workday is `manual` in phase 1 instead of a half-built server adapter.
 

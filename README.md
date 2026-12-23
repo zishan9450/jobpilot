@@ -72,13 +72,13 @@ Jobpilot is for a short list of roles you would actually take.
 
 Live submit stays off until you do this. Do not point the mock script at a real employer.
 
-1. Apply `supabase/migrations/20261216190000_auto_apply_ready.sql` and `supabase/migrations/20261216203000_pipeline_scale.sql` (`supabase db push`). The first adds the strong-only and LLM-answer settings, sets the default auto-submit score for **new** preference rows to 0.65, and records bring-your-own token use separately. Existing rows keep their score. The second adds `auto_submit_min_label` (default `partial`), `timezone` (default `Asia/Kolkata`), and `daily_pipeline_stats`. It does not rewrite stored scores.
+1. Apply `supabase/migrations/20261216190000_auto_apply_ready.sql`, `supabase/migrations/20261216203000_pipeline_scale.sql`, and `supabase/migrations/20261223140000_quick_finish_extension.sql` (`supabase db push`). The first adds the strong-only and LLM-answer settings, sets the default auto-submit score for **new** preference rows to 0.65, and records bring-your-own token use separately. Existing rows keep their score. The second adds `auto_submit_min_label` (default `partial`), `timezone` (default `Asia/Kolkata`), and `daily_pipeline_stats`. It does not rewrite stored scores. The third adds hashed Chrome extension tokens and the Quick-Finish RPCs.
 2. Redeploy the worker and the web app. Leave `JOBPILOT_ALLOW_LIVE_SUBMIT` unset or `0`. If the worker has `PREPARE_LIMIT` set below 24, raise it to 24 or unset it so the new default applies. Do not change that until this build is the one deployed.
 3. Run `python scripts/mock_ats_submit.py`. It must print `submitted=True` and a confirmation from the local mock form.
 4. Set `JOBPILOT_ALLOW_LIVE_SUBMIT=1` on the worker only, then restart it.
 5. Optional: set `MONTHLY_TOKEN_CAP` on the worker. Unset keeps `quota_limits.monthly_token_cap` (default 200000). A key saved in Settings is encrypted and its usage does not spend that cap.
 6. In Settings, turn on auto-submit and set these exact values: `auto_submit_min_label=partial`, `auto_submit_min_score=0.55`, `daily_application_cap=20`. Leave the timezone as `Asia/Kolkata` (09:00–21:00 pacing). **Submit all eligible** on the dashboard uses the same gates without requiring the auto-submit toggle. Approve + SUBMIT still sends one application you already approved.
-7. Captcha, login, an unsupported ATS, and a form missing name, email, or a PDF resume stay on `needs_you` and are not sent. A hourly re-evaluation retries those up to 3 times.
+7. Captcha, login, an unsupported ATS, and a form missing name, email, or a PDF resume stay on `needs_you` and are not sent. CAPTCHA holds stay in Quick-Finish until you finish them in Chrome. Other holds can be re-evaluated up to 3 times.
 
 ## How it fits together
 

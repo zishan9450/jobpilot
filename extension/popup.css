@@ -1,0 +1,92 @@
+:root {
+  color: #111827;
+  font: 13px/1.4 ui-sans-serif, system-ui, sans-serif;
+}
+body {
+  margin: 0;
+  width: 340px;
+  background: #f3f5fc;
+}
+header,
+section {
+  padding: 12px 14px;
+}
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #fff;
+  border-bottom: 1px solid #e5e7eb;
+  letter-spacing: 0.12em;
+  font-size: 12px;
+}
+#status {
+  letter-spacing: 0;
+  color: #6b7280;
+  font-weight: 500;
+}
+label {
+  display: block;
+  margin-bottom: 8px;
+  color: #4b5563;
+}
+input {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  box-sizing: border-box;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 8px;
+}
+button {
+  border: 0;
+  border-radius: 999px;
+  background: #e53935;
+  color: #fff;
+  padding: 8px 12px;
+  cursor: pointer;
+}
+button.ghost {
+  background: #fff;
+  color: #2338a0;
+  border: 1px solid #e5e7eb;
+}
+.row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+h1 {
+  font-size: 14px;
+  margin: 0 0 8px;
+}
+ul {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+  max-height: 240px;
+  overflow: auto;
+}
+li {
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  padding: 8px;
+  margin-bottom: 8px;
+}
+li p {
+  margin: 0;
+}
+li .meta {
+  color: #6b7280;
+  font-size: 12px;
+}
+li .actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+.error {
+  color: #e53935;
+}

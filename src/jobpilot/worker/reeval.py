@@ -23,6 +23,22 @@ def hold_blocks_timer_replan(reason: str | None) -> bool:
     return any(marker in folded for marker in _HOLD_NOT_FIXED_BY_REPLAN)
 
 
+def captcha_hold(application: dict[str, Any] | None) -> bool:
+    """Cloud Playwright cannot clear a CAPTCHA. Those rows wait in Quick-Finish."""
+    if not application:
+        return False
+    review = application.get("review") if isinstance(application.get("review"), dict) else {}
+    blob = " ".join(
+        str(part or "")
+        for part in (
+            review.get("hold_reason"),
+            review.get("human_challenge"),
+            application.get("notes"),
+        )
+    ).casefold()
+    return "captcha" in blob
+
+
 @dataclass(frozen=True)
 class EvalPlan:
     user_id: str

@@ -1,6 +1,6 @@
 "use client";
 
-import { Bot, CircleHelp, Files, Settings, UserRound } from "lucide-react";
+import { Bot, CircleHelp, Files, Settings, UserRound, Zap } from "lucide-react";
 import Link, { useLinkStatus } from "next/link";
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
@@ -8,6 +8,7 @@ import type { ReactNode } from "react";
 const LINKS = [
   { href: "/copilots", label: "Copilots", icon: Bot },
   { href: "/applications", label: "Applications", icon: Files },
+  { href: "/quick-finish", label: "Quick-Finish", icon: Zap },
   { href: "/questions", label: "Questions", icon: CircleHelp },
   { href: "/profile", label: "Profile", icon: UserRound },
 ] as const;
@@ -45,7 +46,7 @@ function PendingBody({ active, children }: { active: boolean; children: ReactNod
   );
 }
 
-export function AppShell({ children }: { children: ReactNode }) {
+export function AppShell({ children, captchaCount = 0 }: { children: ReactNode; captchaCount?: number }) {
   const pathname = usePathname();
   return (
     <div className="min-h-screen bg-[#F3F5FC] text-[#111827]">
@@ -68,6 +69,9 @@ export function AppShell({ children }: { children: ReactNode }) {
                 >
                   <Icon className="h-4 w-4" />
                   {label}
+                  {href === "/quick-finish" && captchaCount > 0 ? (
+                    <span className="rounded-full bg-[#E53935] px-1.5 text-[10px] font-semibold text-white">{captchaCount}</span>
+                  ) : null}
                 </PendingLink>
               );
             })}
@@ -84,6 +88,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           {LINKS.map(({ href, label }) => (
             <PendingLink key={href} href={href} label={label} className="rounded-full px-3 py-1 text-sm text-[#4B5563]">
               {label}
+              {href === "/quick-finish" && captchaCount > 0 ? ` (${captchaCount})` : ""}
             </PendingLink>
           ))}
         </nav>

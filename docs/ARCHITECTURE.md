@@ -57,7 +57,12 @@ Next.js App Router, TypeScript, Tailwind, and a small shadcn-style component set
 | `/answers` | Answer bank |
 | `/questions` | Questions the bank could not answer |
 | `/settings` | Caps, auto-apply, bring-your-own key, account deletion |
-| `/api/extension/profile` | Read-only autofill payload for a future extension |
+| `/quick-finish` | CAPTCHA-held and ready applications for Quick-Finish |
+| `/api/extension/profile` | Read-only autofill payload for the Chrome extension |
+| `/api/extension/queue` | Quick-Finish queue for the web app and the extension |
+| `/api/extension/applications/[id]/payload` | Autofill fields, standing answers, and resume metadata |
+| `/api/extension/applications/[id]/resume` | Tailored resume PDF for the extension file input |
+| `/api/extension/applications/[id]/complete` | Marks a Quick-Finish application submitted or skipped |
 | `/api/settings/openai-key` | Proxies key writes to the worker |
 | `/api/account` | Deletes the signed-in account |
 
