@@ -12,9 +12,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from jobpilot.answers.bank import AnswerEntry
+from jobpilot.apply.confirm import visible_validation_errors
 from jobpilot.apply.detect import detect_challenge
 from jobpilot.apply.forms import resolve_form_url
-from jobpilot.apply.mapping import FieldPlan, field_needs_answer
+from jobpilot.apply.mapping import FieldPlan, consent_choice, field_needs_answer
 from jobpilot.apply.runner import (
     ApplyExecution,
     ApplyPlan,
@@ -33,6 +34,8 @@ class PlaywrightFiller:
         self.submitted = False
         self.confirmation_html = ""
         self.screenshot: bytes | None = None
+        self.post_url = ""
+        self.validation_errors: list[str] = []
 
     def fill(self, selector: str, value: str) -> None:
         self._refuse_password(selector)
@@ -41,13 +44,43 @@ class PlaywrightFiller:
 
     def upload(self, selector: str, path: str) -> None:
         self._refuse_password(selector)
+        if not path:
+            raise RuntimeError("resume upload is required before submit")
         self.page.set_input_files(selector, path)  # type: ignore[attr-defined]
+        files = self.page.eval_on_selector(  # type: ignore[attr-defined]
+            selector,
+            "el => (el.files && el.files.length) ? el.files.length : 0",
+        )
+        if not files:
+            raise RuntimeError("resume failed to upload")
         self.actions.append(("upload", selector, path))
 
     def select(self, selector: str, value: str) -> None:
         self._refuse_password(selector)
-        self.page.select_option(selector, label=value)  # type: ignore[attr-defined]
+        page = self.page
+        locator = page.locator(selector)  # type: ignore[attr-defined]
+        tag = ""
+        role = ""
+        try:
+            tag = str(locator.evaluate("el => el.tagName") or "")
+            role = str(locator.get_attribute("role") or "")
+        except Exception:
+            tag = ""
+        if tag.casefold() == "select":
+            page.select_option(selector, label=value)  # type: ignore[attr-defined]
+        else:
+            locator.click()
+            option = page.get_by_role("option", name=value)  # type: ignore[attr-defined]
+            try:
+                option.first.click(timeout=4000)
+            except Exception:
+                texts = page.locator("[role=option]").all_text_contents()  # type: ignore[attr-defined]
+                picked = consent_choice(value, [str(item).strip() for item in texts if str(item).strip()])
+                if not picked:
+                    raise
+                page.get_by_role("option", name=picked).first.click(timeout=4000)  # type: ignore[attr-defined]
         self.actions.append(("select", selector, value))
+        del role
 
     def check(self, selector: str) -> None:
         self._refuse_password(selector)
@@ -59,10 +92,26 @@ class PlaywrightFiller:
         self.submitted = True
         self.actions.append(("submit", selector, None))
         try:
-            self.page.wait_for_load_state("domcontentloaded", timeout=8000)  # type: ignore[attr-defined]
+            self.page.wait_for_function(  # type: ignore[attr-defined]
+                """() => {
+                  const url = location.href || '';
+                  const text = document.body ? document.body.innerText : '';
+                  if (url.toLowerCase().includes('/confirmation')) return true;
+                  if (/thank you for applying|application submitted|application received/i.test(text)) return true;
+                  if (/security code|verification code/i.test(text)) return true;
+                  if (document.querySelector('[aria-invalid="true"], .error, .field-error')) return true;
+                  return false;
+                }""",
+                timeout=10000,
+            )
         except Exception:
-            pass
+            try:
+                self.page.wait_for_load_state("domcontentloaded", timeout=4000)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        self.post_url = str(getattr(self.page, "url", "") or "")
         self.confirmation_html = self.page.content()  # type: ignore[attr-defined]
+        self.validation_errors = visible_validation_errors(self.confirmation_html)
         try:
             self.screenshot = self.page.screenshot(type="jpeg", quality=40)  # type: ignore[attr-defined]
         except Exception:
@@ -230,6 +279,8 @@ def run_browser(
             execution = execute_plan(live, filler, mode=mode, confirm=confirm, reveal=reveal)
             execution.confirmation_html = filler.confirmation_html
             execution.screenshot = filler.screenshot
+            execution.post_url = filler.post_url
+            execution.validation_errors = list(filler.validation_errors)
             state.parent.mkdir(parents=True, exist_ok=True)
             context.storage_state(path=str(state))
             context.close()

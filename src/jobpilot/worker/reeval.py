@@ -10,6 +10,17 @@ MAX_EVAL_ATTEMPTS = 3
 EVAL_STALE = timedelta(hours=4)
 _BACKOFF = (timedelta(0), timedelta(hours=2), timedelta(hours=6))
 RETRY_STATUSES = ("prepared", "needs_you", "approved")
+# Timer replan cannot clear these. A person has to retry or solve the wall.
+_HOLD_NOT_FIXED_BY_REPLAN = (
+    "captcha detected",
+    "login detected",
+    "the application form had no fields",
+)
+
+
+def hold_blocks_timer_replan(reason: str | None) -> bool:
+    folded = (reason or "").casefold()
+    return any(marker in folded for marker in _HOLD_NOT_FIXED_BY_REPLAN)
 
 
 @dataclass(frozen=True)
@@ -63,6 +74,8 @@ def plan_reevaluations(rows: list[dict[str, Any]], now: datetime) -> list[EvalPl
     for row in rows:
         status = str(row.get("status") or "")
         if status not in RETRY_STATUSES:
+            continue
+        if hold_blocks_timer_replan(str(row.get("hold_reason") or row.get("notes") or "")):
             continue
         attempts = int(row.get("attempts") or 0)
         if not evaluation_due(

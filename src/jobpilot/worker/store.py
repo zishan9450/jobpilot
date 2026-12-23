@@ -244,13 +244,15 @@ class Store:
         ).fetchone()
 
     def save_profile_embedding(self, user_id: str, values: list[float]) -> None:
+        literal = vector_literal(values)
         self.conn.execute(
             """
             update profile_facts
             set embedding = %s::vector
             where user_id = %s and locked
+              and embedding is distinct from %s::vector
             """,
-            (vector_literal(values), user_id),
+            (literal, user_id, literal),
         )
 
     def jobs_for_scoring(self, user_id: str, *, rescore: bool) -> list[JobPosting]:
@@ -872,7 +874,7 @@ class Store:
                    'submission' as kind
             from applications a
             where a.user_id = %s
-              and a.status in ('submitted', 'submit_unconfirmed')
+              and a.status = 'submitted'
               and coalesce(a.submitted_at, a.updated_at) >= %s
               and coalesce(a.submitted_at, a.updated_at) < %s
               and (%s = '' or lower(a.company) = lower(%s))
@@ -926,6 +928,7 @@ class Store:
                   a.user_id::text as user_id,
                   a.status,
                   a.updated_at,
+                  coalesce(a.review->>'hold_reason', a.notes, '') as hold_reason,
                   (
                     select count(*) from work_queue w
                     where w.user_id = a.user_id
@@ -1173,6 +1176,7 @@ class Store:
                 select company, title, confirmation, outcome
                 from submit_audit
                 where user_id = %s
+                  and outcome = 'submitted'
                   and submitted_at >= date_trunc('day', clock_timestamp() at time zone 'utc')
                 order by submitted_at
                 """,

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-_SUBMITTED = frozenset({"submitted", "submit_unconfirmed"})
+_SUBMITTED = frozenset({"submitted"})
 _IN_FLIGHT = frozenset({"queued", "running"})
 
 

@@ -9,6 +9,7 @@ from cryptography.fernet import Fernet
 
 from jobpilot.apply.audit import redact_audit_fields
 from jobpilot.apply.confirm import confirmation_text, job_still_open
+from jobpilot.apply.limits import SubmitEvent, counts_toward_cap
 from jobpilot.apply.policy import SubmitContext, decide
 from jobpilot.apply.standing import StandingAnswers, answer_for_label, sensitive_json
 from jobpilot.worker.crypto import decrypt_secret, encrypt_secret
@@ -179,6 +180,12 @@ def test_confirmation_pages_for_each_ats() -> None:
     assert confirmation_text(ashby)
     assert confirmation_text(lever)
     assert confirmation_text("<p>Still filling the form</p>") is None
+    assert counts_toward_cap(
+        SubmitEvent(application_id="a", application_status="submit_unconfirmed", kind="submission")
+    ) is False
+    assert counts_toward_cap(
+        SubmitEvent(application_id="a", application_status="submitted", kind="submission")
+    ) is True
     assert job_still_open(200, "<p>Open role</p>") is True
     assert job_still_open(404, "") is False
     assert job_still_open(200, "This position has been filled") is False

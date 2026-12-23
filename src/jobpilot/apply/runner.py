@@ -10,7 +10,7 @@ from typing import Protocol
 from jobpilot.answers.bank import AnswerEntry, import_answers, resolve_question
 from jobpilot.apply.detect import detect_ats
 from jobpilot.apply.forms import redact_sensitive
-from jobpilot.apply.mapping import ApplyPlan, FieldPlan, field_needs_answer, map_fields
+from jobpilot.apply.mapping import ApplyPlan, FieldPlan, field_needs_answer, map_fields, resume_upload_ready
 from jobpilot.apply.questions import decode_choices, fields_in_fill_order
 from jobpilot.config import Settings
 from jobpilot.db import Database, utc_now
@@ -77,6 +77,8 @@ class ApplyExecution:
     actions: list[tuple[str, str, str | None]]
     confirmation_html: str = ""
     screenshot: bytes | None = None
+    post_url: str = ""
+    validation_errors: list[str] = field(default_factory=list)
 
 
 def submit_allowed(mode: str, confirm: str | None, plan: ApplyPlan) -> tuple[bool, str | None]:
@@ -91,6 +93,8 @@ def submit_allowed(mode: str, confirm: str | None, plan: ApplyPlan) -> tuple[boo
         return False, "dry-run stops before submit"
     if confirm != SUBMIT_PHRASE:
         return False, "submit requires --confirm SUBMIT"
+    if not resume_upload_ready(plan.fields, ats=plan.ats, require_field=plan.ats == "greenhouse"):
+        return False, "resume upload is required before submit"
     return True, None
 
 
@@ -161,9 +165,24 @@ def execute_plan(
                     if label and label not in plan.unknown_questions:
                         plan.unknown_questions.append(label)
 
+    uploaded = any(action == "upload" for action, _selector, _value in filler.actions)
+    if allowed and plan.ats == "greenhouse" and not uploaded and any(
+        item.kind == "file" and "cover" not in (item.label or "").casefold() for item in plan.fields
+    ):
+        allowed = False
+        reason = "resume upload is required before submit"
     if allowed and plan.submit_selector:
         filler.submit(plan.submit_selector)
-        return ApplyExecution(True, "submitted", None, list(filler.actions))
+        return ApplyExecution(
+            True,
+            "submitted",
+            None,
+            list(filler.actions),
+            confirmation_html=getattr(filler, "confirmation_html", "") or "",
+            screenshot=getattr(filler, "screenshot", None),
+            post_url=str(getattr(filler, "post_url", "") or ""),
+            validation_errors=list(getattr(filler, "validation_errors", []) or []),
+        )
     if plan.unknown_questions:
         status = "needs_answers"
     else:

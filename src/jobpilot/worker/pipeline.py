@@ -15,7 +15,13 @@ import httpx
 
 from jobpilot.answers.bank import AnswerEntry
 from jobpilot.apply.audit import redact_audit_fields
-from jobpilot.apply.confirm import ats_probe_url, confirmation_text, job_still_open, posting_is_closed
+from jobpilot.apply.confirm import (
+    ats_probe_url,
+    classify_submit_outcome,
+    confirmation_text,
+    job_still_open,
+    posting_is_closed,
+)
 from jobpilot.apply.detect import detect_ats
 from jobpilot.apply.forms import (
     application_url,
@@ -29,7 +35,7 @@ from jobpilot.apply.forms import (
     resolve_form_url,
     screenshot_b64,
 )
-from jobpilot.apply.mapping import FieldPlan, field_needs_answer, is_option_only
+from jobpilot.apply.mapping import FieldPlan, field_needs_answer, is_option_only, resume_upload_ready
 from jobpilot.apply.open_ended import fill_open_ended, llm_submit_block
 from jobpilot.apply.pacing import next_submit_at
 from jobpilot.apply.policy import SubmitContext, decide
@@ -531,6 +537,11 @@ def _review_payload(plan: Any, execution: Any | None = None) -> dict[str, Any]:
         payload["actions"] = [
             {"action": action, "selector": selector, "value": value} for action, selector, value in execution.actions
         ]
+        if getattr(execution, "post_url", ""):
+            payload["post_url"] = execution.post_url
+        errors = list(getattr(execution, "validation_errors", []) or [])
+        if errors:
+            payload["validation_errors"] = errors
     return payload
 
 
@@ -802,8 +813,9 @@ def prepare_application(
         render=html is None,
         standing=standing,
     )
+    draft_cache: dict[str, Any] = {}
     if provider is not None:
-        fill_open_ended(
+        draft_cache = fill_open_ended(
             plan,
             profile=profile,
             company=job.company,
@@ -816,6 +828,8 @@ def prepare_application(
             writing_style=style,
         )
     review = _review_payload(plan)
+    if draft_cache:
+        review["llm_drafts"] = draft_cache
     review.update(extra)
     gap = _form_gap(plan, str(extra.get("form_source") or ""))
     wall = f"{plan.human_challenge} detected" if plan.human_challenge else ""
@@ -1161,6 +1175,12 @@ def _form_gap(plan: Any, form_source: str) -> str:
     if not plan.fields:
         return missing_core_fields(plan) or ""
     if form_source == "greenhouse_questions":
+        # The questions API omits name and email, but a skipped resume still blocks.
+        resume_fields = [field for field in plan.fields if field.kind == "file" or field.action == "upload"]
+        if resume_fields and not resume_upload_ready(
+            plan.fields, ats=plan.ats or "greenhouse", require_field=False
+        ):
+            return "resume upload is required before submit"
         return ""
     if form_source in {"html", "playwright"}:
         return missing_core_fields(plan) or ""
@@ -1221,14 +1241,16 @@ def _draft_answers(
     resume_text: str,
     standing: StandingAnswers | None = None,
     writing_style: str = "",
-) -> None:
+    draft_cache: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    prior = dict(draft_cache or {})
     if not hasattr(store, "usage"):
-        return
+        return prior
     provider, source = provider_for(store, user_id, settings)
     if provider is None:
-        return
+        return prior
     try:
-        fill_open_ended(
+        return fill_open_ended(
             plan,
             profile=profile,
             company=company,
@@ -1239,6 +1261,7 @@ def _draft_answers(
             provider=provider,
             allow=_allow_llm(store, user_id),
             writing_style=writing_style,
+            draft_cache=prior,
         )
     finally:
         charge(store, user_id, provider, source)
@@ -1250,7 +1273,7 @@ def submit_eligible(store: Store, user_id: str, settings: WorkerSettings) -> dic
     held = 0
     for row in store.open_applications(user_id):
         result = run_apply(store, user_id, str(row["id"]), settings, mode="submit", source="bulk")
-        if result.get("status") in {"submitted", "submit_unconfirmed"}:
+        if result.get("status") == "submitted":
             submitted += 1
         else:
             held += 1
@@ -1346,7 +1369,8 @@ def run_apply(
         render=html is None,
         standing=standing,
     )
-    _draft_answers(
+    previous_review = application["review"] if isinstance(application.get("review"), dict) else {}
+    draft_cache = _draft_answers(
         store,
         user_id,
         settings,
@@ -1358,6 +1382,7 @@ def run_apply(
         resume_text=application.get("resume_md") or "",
         standing=standing,
         writing_style=style,
+        draft_cache=previous_review.get("llm_drafts") if isinstance(previous_review.get("llm_drafts"), dict) else {},
     )
     hold_reason = ""
     if wanted == "submit":
@@ -1381,6 +1406,16 @@ def run_apply(
     if live_ok and not is_public_http_url(url):
         live_ok = False
         hold_reason = hold_reason or "application URL is not a public address"
+    if live_ok and not resume_upload_ready(
+        plan.fields,
+        ats=plan.ats or job.source,
+        resume_path=resume_path,
+        require_field=(plan.ats or job.source) == "greenhouse",
+    ):
+        live_ok = False
+        hold_reason = hold_reason or "resume upload is required before submit"
+        wanted = "dry-run"
+        confirm = None
     if live_ok and not any(field_needs_answer(field) for field in plan.fields):
         try:
             from jobpilot.apply.browser import run_browser
@@ -1437,13 +1472,30 @@ def run_apply(
     else:
         execution_status = execution.status
     confirmation = confirmation_text(execution.confirmation_html) if execution.submitted else None
-    if execution.submitted and confirmation:
-        execution_status = "submitted"
-    elif execution.submitted:
-        execution_status = "submit_unconfirmed"
-        hold_reason = "submit was clicked but the confirmation page was not recognised"
+    post_url = str(getattr(execution, "post_url", "") or "")
+    if execution.submitted:
+        outcome, outcome_reason = classify_submit_outcome(post_url, execution.confirmation_html)
+        execution_status = outcome
+        if outcome == "submitted":
+            confirmation = confirmation or outcome_reason
+            hold_reason = ""
+        else:
+            hold_reason = outcome_reason
+            confirmation = None
     status = product_status(execution_status, current=str(application["status"]))
-    gap = _form_gap(plan, str(extra.get("form_source") or ""))
+    live_source = "playwright" if execution.submitted or getattr(execution, "post_url", "") else str(
+        extra.get("form_source") or ""
+    )
+    gap = _form_gap(plan, live_source if plan.fields else str(extra.get("form_source") or ""))
+    if execution.submitted and not resume_upload_ready(
+        plan.fields,
+        ats=plan.ats or job.source,
+        resume_path=resume_path,
+        require_field=(plan.ats or job.source) == "greenhouse",
+    ):
+        status = "needs_you"
+        hold_reason = "resume upload is required before submit"
+        gap = hold_reason
     wall = _takeover_reason(plan, execution)
     if gap and status not in {"submitted", "submit_unconfirmed"}:
         status = "needs_you"
@@ -1453,6 +1505,13 @@ def run_apply(
         hold_reason = hold_reason or wall
     previous = application["review"] if isinstance(application["review"], dict) else {}
     review = {**previous, **_review_payload(plan, execution)}
+    if draft_cache:
+        review["llm_drafts"] = draft_cache
+    if post_url:
+        review["post_url"] = post_url
+    errors = list(getattr(execution, "validation_errors", []) or [])
+    if errors:
+        review["validation_errors"] = errors
     for key in ("screenshot_jpeg", "form_source", "prompt_injection", "human_challenge"):
         if extra.get(key):
             review[key] = extra[key]
@@ -1500,7 +1559,7 @@ def run_apply(
         notes=hold_reason or execution.blocked_reason or plan.manual_reason or "",
         review=review,
         result=review,
-        submitted=status in {"submitted", "submit_unconfirmed"},
+        submitted=status == "submitted",
     )
     if status not in {"submitted", "submit_unconfirmed"}:
         store.clear_submit_claim(user_id, application_id)
@@ -1681,7 +1740,8 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
         render=True,
         standing=standing,
     )
-    _draft_answers(
+    previous_review = application["review"] if isinstance(application.get("review"), dict) else {}
+    draft_cache = _draft_answers(
         store,
         user_id,
         settings,
@@ -1693,6 +1753,7 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
         resume_text=str(application.get("resume_md") or ""),
         standing=standing,
         writing_style=style,
+        draft_cache=previous_review.get("llm_drafts") if isinstance(previous_review.get("llm_drafts"), dict) else {},
     )
     gap = _form_gap(plan, str(extra.get("form_source") or ""))
     challenge = plan.human_challenge or (extra.get("human_challenge") if isinstance(extra, dict) else None)
@@ -1704,6 +1765,8 @@ def replan_application(store: Store, user_id: str, application_id: str, settings
     review = application["review"] if isinstance(application["review"], dict) else {}
     review = {**review, **_review_payload(plan)}
     review.update(extra)
+    if draft_cache:
+        review["llm_drafts"] = draft_cache
     if gap:
         review["hold_reason"] = gap
     elif wall:
