@@ -16,16 +16,99 @@ _CLOSED = re.compile(
 )
 
 
+_VERIFY = re.compile(
+    r"(?i)(security code|verification code|enter the \d+-character|"
+    r"we (have )?sent (you )?a (code|verification)|"
+    r"confirm your email|check your email for (a |the )?code)"
+)
+_VERIFY_INPUT = re.compile(
+    r"(?i)(security[_-]?code|verification[_-]?code|email[_-]?code|one[_-]?time)"
+)
+_ERROR = re.compile(
+    r"(?i)(this field is required|please (fill|complete|select|upload)|"
+    r"is required|invalid|must be|there was a problem|couldn't submit|"
+    r"could not submit|fix the errors)"
+)
+_FORM_STILL_OPEN = re.compile(
+    r"(?i)(submit application|type=[\"']submit[\"']|id=[\"']submit)"
+)
+
+
+def _plain(html: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", html or "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def confirmation_text(html: str) -> str | None:
     """A short confirmation sentence, or None when the page does not say it was received."""
-    text = re.sub(r"<[^>]+>", " ", html or "")
-    text = re.sub(r"\s+", " ", text).strip()
+    text = _plain(html)
     match = _SUCCESS.search(text)
     if not match:
         return None
     start = max(0, match.start() - 40)
     end = min(len(text), match.end() + 80)
     return text[start:end].strip()
+
+
+def confirmation_url(url: str) -> bool:
+    folded = (url or "").casefold()
+    return "/confirmation" in folded or folded.rstrip("/").endswith("/confirm")
+
+
+def verification_code_required(html: str) -> bool:
+    text = _plain(html)
+    if _VERIFY.search(text):
+        return True
+    return bool(_VERIFY_INPUT.search(html or ""))
+
+
+def visible_validation_errors(html: str) -> list[str]:
+    """Visible field errors left on the page after Submit."""
+    found: list[str] = []
+    raw = html or ""
+    for match in re.finditer(
+        r'(?is)<[^>]*(?:aria-invalid=["\']true["\']|class=["\'][^"\']*\b(?:error|field-error|invalid)[^"\']*["\'])[^>]*>(.*?)</',
+        raw,
+    ):
+        snippet = _plain(match.group(1))
+        if snippet and snippet not in found:
+            found.append(snippet[:240])
+    text = _plain(raw)
+    if not found:
+        hit = _ERROR.search(text)
+        if hit:
+            start = max(0, hit.start() - 20)
+            found.append(text[start : hit.end() + 80].strip())
+    return found[:8]
+
+
+def form_still_open(html: str) -> bool:
+    raw = html or ""
+    if confirmation_text(raw):
+        return False
+    if _FORM_STILL_OPEN.search(raw):
+        return True
+    folded = raw.casefold()
+    return "submit application" in folded or 'id="resume"' in folded or 'name="email"' in folded
+
+
+def classify_submit_outcome(url: str, html: str) -> tuple[str, str]:
+    """Post-click status and reason.
+
+    Order: confirmation, email/security code, validation or form still open,
+    then an ambiguous transition.
+    """
+    confirmation = confirmation_text(html)
+    if confirmation_url(url) or confirmation:
+        return "submitted", confirmation or "confirmation page"
+    if verification_code_required(html):
+        return "needs_you", "verification code required"
+    errors = visible_validation_errors(html)
+    if errors:
+        return "needs_you", errors[0]
+    if form_still_open(html):
+        return "needs_you", "the application form was still on screen after submit"
+    return "submit_unconfirmed", "submit was clicked but the confirmation page was not recognised"
 
 
 def job_still_open(status_code: int, html: str) -> bool:

@@ -44,7 +44,22 @@ _SYNONYMS: tuple[tuple[str, str], ...] = (
     ("country", "country"),
     ("name", "full_name"),
 )
-_CONSENT = ("privacy", "consent", "terms", "gdpr", "i agree", "acknowledge")
+_CONSENT = (
+    "privacy",
+    "consent",
+    "terms",
+    "gdpr",
+    "i agree",
+    "acknowledge",
+    "sms",
+    "whatsapp",
+    "text message",
+    "text messages",
+)
+_FILE_BUTTON = frozenset({"attach", "browse", "upload", "choose file", "choose a file", "dropbox", "enter manually"})
+_ACK_OPTION = re.compile(
+    r"(?i)(acknowledge|confirm|i agree|i have read|i have reviewed|yes)"
+)
 
 
 @dataclass
@@ -118,12 +133,46 @@ def selector_for(element: Tag) -> str:
     return ""
 
 
+def _file_label(soup: BeautifulSoup, element: Tag) -> str:
+    """Greenhouse hides the file input and labels it Attach. Use the upload heading."""
+    group = element.find_parent(attrs={"aria-labelledby": True})
+    labelledby = ""
+    if isinstance(group, Tag):
+        labelledby = str(group.get("aria-labelledby") or "")
+    if not labelledby:
+        parent = element.find_parent(class_=lambda value: isinstance(value, str) and "file-upload" in value)
+        if isinstance(parent, Tag):
+            heading = parent.select_one(".upload-label, .label")
+            if isinstance(heading, Tag):
+                text = heading.get_text(" ", strip=True)
+                if text:
+                    return text
+    for item_id in labelledby.split():
+        node = soup.find(id=item_id)
+        if isinstance(node, Tag):
+            text = node.get_text(" ", strip=True)
+            if text:
+                return text
+    element_id = str(element.get("id") or element.get("name") or "").casefold()
+    if "cover" in element_id:
+        return "Cover Letter"
+    if "resume" in element_id or element_id in {"file", "cv"}:
+        return "Resume/CV"
+    return ""
+
+
 def _label_text(soup: BeautifulSoup, element: Tag) -> str:
+    if _kind(element) == "file":
+        headed = _file_label(soup, element)
+        if headed:
+            return headed
     element_id = element.get("id")
     if isinstance(element_id, str):
         label = soup.find("label", attrs={"for": element_id})
         if isinstance(label, Tag):
-            return label.get_text(" ", strip=True)
+            text = label.get_text(" ", strip=True)
+            if text.casefold() not in _FILE_BUTTON:
+                return text
     parent = element.find_parent("label")
     if isinstance(parent, Tag):
         return parent.get_text(" ", strip=True)
@@ -162,6 +211,10 @@ def _kind(element: Tag) -> str:
         return "checkbox"
     if input_type == "radio":
         return "radio"
+    role = str(element.get("role") or "").casefold()
+    popup = str(element.get("aria-haspopup") or "").casefold()
+    if role == "combobox" or popup in {"listbox", "true"}:
+        return "select"
     return "text"
 
 
@@ -226,7 +279,7 @@ def extract_controls(html: str) -> tuple[list[Control], str]:
         kind = _kind(element)
         if kind in {"hidden", "submit", "button", "image", "reset", "password"}:
             continue
-        if _is_hidden(element):
+        if kind != "file" and _is_hidden(element):
             continue
         selector = selector_for(element)
         required = element.has_attr("required") or element.get("aria-required") == "true"
@@ -266,6 +319,9 @@ def extract_controls(html: str) -> tuple[list[Control], str]:
 
 def _profile_key(label: str) -> str | None:
     folded = label.casefold()
+    # "By selecting YES, I consent ... at the phone number provided" is not a phone field.
+    if _is_consent(label):
+        return None
     best: tuple[int, str] | None = None
     for phrase, key in _SYNONYMS:
         if re.search(rf"\b{re.escape(phrase)}\b", folded) and (best is None or len(phrase) > best[0]):
@@ -425,28 +481,90 @@ def is_choice_kind(kind: str) -> bool:
     return folded in _CHOICE_KINDS or "select" in folded
 
 
+def is_resume_field(field: FieldPlan) -> bool:
+    selector = (field.selector or "").casefold()
+    label = (field.label or "").casefold()
+    if field.kind == "file" and "cover" not in selector and "cover" not in label:
+        return True
+    return "resume" in selector or label in {"resume", "resume/cv", "cv"} or _profile_key(field.label or "") == "resume"
+
+
+def resume_upload_ready(
+    plan_fields: list[FieldPlan],
+    *,
+    ats: str = "",
+    resume_path: str = "",
+    require_field: bool | None = None,
+) -> bool:
+    """True when a resume control, if present, has a real upload.
+
+    Live Greenhouse submit also requires the resume control to be on the plan.
+    The questions API sometimes omits the standard resume input, so a missing
+    field is allowed only when require_field is false.
+    """
+    resume_fields = [field for field in plan_fields if is_resume_field(field)]
+    greenhouse = (ats or "").casefold() == "greenhouse"
+    must_have_field = greenhouse if require_field is None else require_field
+    if not resume_fields:
+        return not must_have_field
+    path = (resume_path or "").strip()
+    for item in resume_fields:
+        value = (item.value or "").strip()
+        if item.action == "upload" and value and not value.casefold().endswith(".md"):
+            return True
+        if item.action == "upload" and path and not path.casefold().endswith(".md") and value:
+            return True
+    return False
+
+
 def field_needs_answer(field: FieldPlan) -> bool:
     """True when a required field still blocks submit.
 
-    Optional questions never block. Blank labels and consent prose are not
-    questions. A required consent checkbox is answered only once it is checked.
+    Optional questions never block. Blank labels are not questions. A required
+    consent control is answered only once it is checked or a choice is selected.
+    A skipped or empty resume upload still blocks.
     """
     label = (field.label or "").strip()
+    if is_resume_field(field) and field.required:
+        value = (field.value or "").strip()
+        return field.action != "upload" or not value or value.casefold().endswith(".md")
     if not label or is_option_only(label):
         return False
-    if field.kind not in {"checkbox", "radio", "choice"} and _is_consent(label):
+    if field.action == "check":
         return False
-    if field.action in {"skip", "check"}:
-        return False
+    if field.action == "skip":
+        return bool(field.required and _is_consent(label))
     if field.action in {"fill", "upload", "select"} and (field.value or "").strip():
         return False
     if not field.required:
         return False
+    if field.kind not in {"checkbox", "radio", "choice", "select"} and _is_consent(label):
+        return field.action in {"review", "queue", "consent"}
     if field.action in {"review", "queue", "fill", "upload", "select"}:
         return True
-    if field.action == "consent" and field.kind in {"checkbox", "radio", "choice"}:
+    if field.action == "consent":
         return True
     return False
+
+
+def consent_choice(label: str, options: list[str]) -> str | None:
+    """Yes, or the single acknowledge option Greenhouse uses for a privacy notice."""
+    if options:
+        yes = [option for option in options if option.casefold().strip(" .") == "yes"]
+        if yes:
+            return yes[0]
+        ack = [option for option in options if _ACK_OPTION.search(option)]
+        if ack:
+            return min(ack, key=len)
+        if len(options) == 1:
+            return options[0]
+        return None
+    folded = (label or "").casefold()
+    if "sms" in folded or "whatsapp" in folded or "text message" in folded:
+        return "Yes"
+    if "acknowledge" in folded or "privacy" in folded:
+        return "Acknowledge/Confirm"
+    return "Yes"
 
 
 def stamp_required(fields: list[FieldPlan], controls: list[Control]) -> None:
@@ -470,6 +588,8 @@ def settle_optional(fields: list[FieldPlan], unknown: list[str]) -> list[str]:
     dropped: set[str] = set()
     for item in fields:
         unanswered = item.action in {"queue", "review"} and not (item.value or "").strip()
+        if is_resume_field(item):
+            continue
         if unanswered and not item.required:
             item.action = "skip"
             item.source = "optional"
@@ -840,6 +960,39 @@ def map_fields(
         if control.kind in {"checkbox", "radio", "choice"}:
             _map_choice(control, profile, answers, standing, fields, unknown, company)
             continue
+        if control.kind == "select" and _is_consent(control.label):
+            picked = consent_choice(control.label, control.options)
+            question = control.label.strip()
+            if picked:
+                fields.append(
+                    FieldPlan(
+                        control.selector,
+                        control.label,
+                        control.kind,
+                        "select",
+                        picked,
+                        "consent",
+                        question,
+                        required=control.required,
+                        options=list(control.options),
+                    )
+                )
+            else:
+                _remember_unknown(unknown, question, control.kind)
+                fields.append(
+                    FieldPlan(
+                        control.selector,
+                        control.label,
+                        control.kind,
+                        "review",
+                        None,
+                        "needs you",
+                        question,
+                        required=control.required,
+                        options=list(control.options),
+                    )
+                )
+            continue
         if is_sensitive_label(control.label):
             saved = answer_for_label(standing, control.label, profile)
             bank = match_question(control.label.strip() or control.selector, answers, company=company)
@@ -885,9 +1038,33 @@ def map_fields(
                 )
             continue
         key = _profile_key(control.label)
-        if control.kind == "file" and (key == "resume" or len(file_controls) == 1):
+        resume_file = control.kind == "file" and (
+            key == "resume"
+            or "resume" in (control.selector or "").casefold()
+            or (control.label or "").casefold() in {"resume", "resume/cv", "cv"}
+            or (len(file_controls) == 1 and "cover" not in (control.selector or "").casefold())
+        )
+        if resume_file:
             fields.append(
-                FieldPlan(control.selector, control.label or "Resume", "file", "upload", resume_path, "profile")
+                FieldPlan(
+                    control.selector,
+                    control.label or "Resume/CV",
+                    "file",
+                    "upload",
+                    resume_path,
+                    "profile",
+                    required=True if ats == "greenhouse" else control.required,
+                )
+            )
+            continue
+        if control.kind == "file" and "cover" in ((control.selector or "") + (control.label or "")).casefold():
+            fields.append(
+                FieldPlan(control.selector, control.label or "Cover Letter", "file", "skip", None, "optional")
+            )
+            continue
+        if control.kind == "file":
+            fields.append(
+                FieldPlan(control.selector, control.label or "Resume/CV", "file", "upload", resume_path, "profile")
             )
             continue
         if key:
@@ -988,6 +1165,10 @@ def map_fields(
         )
     _copy_control_options(fields, controls)
     stamp_required(fields, controls)
+    if ats == "greenhouse":
+        for item in fields:
+            if is_resume_field(item):
+                item.required = True
     from jobpilot.apply.questions import settle_conditionals
 
     unknown = settle_conditionals(fields, unknown)

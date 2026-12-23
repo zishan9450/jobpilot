@@ -24,7 +24,7 @@ export default async function CopilotsPage() {
       ...draft,
       id,
       matches: (matches ?? []).filter((item) => item.copilot_id === id && !["reject", "filtered"].includes(item.label)).length,
-      applied: (applications ?? []).filter((item) => item.copilot_id === id && ["submitted", "submit_unconfirmed"].includes(item.status)).length,
+      applied: (applications ?? []).filter((item) => item.copilot_id === id && item.status === "submitted").length,
     };
   });
 

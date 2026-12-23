@@ -101,12 +101,21 @@ def test_submit_requires_the_confirmation_phrase(profile: Profile) -> None:
     <form>
       <label for="email">Email</label>
       <input id="email" type="email" required>
+      <label for="resume">Resume/CV</label>
+      <input id="resume" type="file" required>
       <button type="submit" id="submit_btn">Submit</button>
     </form>
     """
     url = "https://boards.greenhouse.io/example/jobs/9"
     blocked, blocked_run = apply_html(
-        html, url=url, profile=profile, answers=[], cover="", resume_path="", mode="submit", confirm="yes"
+        html,
+        url=url,
+        profile=profile,
+        answers=[],
+        cover="",
+        resume_path="/tmp/resume.pdf",
+        mode="submit",
+        confirm="yes",
     )
     assert blocked_run.submitted is False
     assert blocked.ats == "greenhouse"
@@ -116,7 +125,7 @@ def test_submit_requires_the_confirmation_phrase(profile: Profile) -> None:
         profile=profile,
         answers=[],
         cover="",
-        resume_path="",
+        resume_path="/tmp/resume.pdf",
         mode="submit",
         confirm=SUBMIT_PHRASE,
     )

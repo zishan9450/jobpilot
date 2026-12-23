@@ -27,7 +27,7 @@ export default async function DashboardPage({
       supabase.from("quota_limits").select("monthly_token_cap, monthly_llm_call_cap").maybeSingle(),
       supabase.from("notifications").select("id, kind, payload, created_at, read_at").order("created_at", { ascending: false }).limit(5),
       tab === "submitted"
-        ? supabase.from("submit_audit").select("id, company, title, confirmation, outcome, submitted_at").order("submitted_at", { ascending: false }).limit(30)
+        ? supabase.from("submit_audit").select("id, company, title, confirmation, outcome, submitted_at").eq("outcome", "submitted").order("submitted_at", { ascending: false }).limit(30)
         : Promise.resolve({ data: [] as { id: string; company: string; title: string; confirmation: string | null; outcome: string; submitted_at: string }[] }),
     ]),
   );

@@ -6,9 +6,10 @@ the fact lock, or that names a skill the profile does not contain, is dropped.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-from typing import Protocol
+from typing import Any, Protocol
 
 from jobpilot.apply.mapping import ApplyPlan, FieldPlan, is_choice_kind
 from jobpilot.apply.standing import StandingAnswers, is_sensitive_label
@@ -179,6 +180,15 @@ def llm_submit_block(fields: list[FieldPlan], *, allow: bool) -> str:
     return ""
 
 
+def facts_fingerprint(profile: Profile, resume_text: str, standing: StandingAnswers | None) -> str:
+    corpus = profile_corpus(profile, resume_text, standing)
+    return hashlib.sha256(corpus.encode("utf-8")).hexdigest()
+
+
+def _cache_key(label: str) -> str:
+    return re.sub(r"\s+", " ", (label or "").strip().casefold())
+
+
 def fill_open_ended(
     plan: ApplyPlan,
     *,
@@ -191,9 +201,16 @@ def fill_open_ended(
     provider: Completer,
     allow: bool,
     writing_style: str = "",
-) -> None:
-    """Replace required free-text gaps with a fact-locked draft. Mutates the plan."""
+    draft_cache: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Replace required free-text gaps with a fact-locked draft. Mutates the plan.
+
+    When the same blank question was already asked and the locked facts have
+    not changed, the prior draft is reused and the model is not called again.
+    """
     corpus = profile_corpus(profile, resume_text, standing)
+    fingerprint = hashlib.sha256(corpus.encode("utf-8")).hexdigest()
+    cache: dict[str, Any] = dict(draft_cache or {})
     allowed = {company, title}
     context = ProseContext(company=company, title=title)
     kept: list[str] = []
@@ -207,35 +224,52 @@ def fill_open_ended(
         if choice and len(field.options) > _MAX_CHOICE_OPTIONS:
             _skip("too_many_options", label, options=len(field.options))
             continue
-        draft = _ask(
-            provider,
-            label,
-            corpus,
-            company,
-            title,
-            description,
-            options=list(field.options) if choice else None,
-            multi=_is_multi(field.kind or ""),
-            writing_style=writing_style,
-        )
+        cached = cache.get(_cache_key(label))
+        if isinstance(cached, dict) and cached.get("facts") == fingerprint:
+            if cached.get("skipped"):
+                _skip("cached", label, detail=str(cached.get("skipped") or ""))
+                continue
+            answer = str(cached.get("answer") or "")
+            try:
+                confidence = float(cached.get("confidence") or 0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+            draft = (answer, confidence) if answer else None
+        else:
+            draft = _ask(
+                provider,
+                label,
+                corpus,
+                company,
+                title,
+                description,
+                options=list(field.options) if choice else None,
+                multi=_is_multi(field.kind or ""),
+                writing_style=writing_style,
+            )
         if draft is None:
+            cache[_cache_key(label)] = {"facts": fingerprint, "skipped": "empty"}
             continue
         answer, confidence = draft
         if choice:
             picked = accepted_option(answer, field.options, multi=_is_multi(field.kind or ""))
             if not picked:
                 _skip("invalid_option", label)
+                cache[_cache_key(label)] = {"facts": fingerprint, "skipped": "invalid_option"}
                 continue
             answer = picked
         else:
             violations = validate_prose(answer, profile, context)
             if violations:
                 _skip("validate_prose", label, detail=violations[0].kind)
+                cache[_cache_key(label)] = {"facts": fingerprint, "skipped": "validate_prose"}
                 continue
             skill = invented_skill(answer, corpus, allowed)
             if skill:
                 _skip("invented_skill", label, detail=skill)
+                cache[_cache_key(label)] = {"facts": fingerprint, "skipped": "invented_skill"}
                 continue
+        cache[_cache_key(label)] = {"facts": fingerprint, "answer": answer, "confidence": confidence}
         if confidence < LLM_CONFIDENCE_GATE:
             _skip("low_confidence", label, confidence=confidence)
         field.value = answer
@@ -251,6 +285,7 @@ def fill_open_ended(
             question = (field.question or "").strip()
             kept = [item for item in kept if item.strip() not in {(label or "").strip(), question}]
     plan.unknown_questions = kept
+    return cache
 
 
 def _blocks(field: FieldPlan) -> bool:

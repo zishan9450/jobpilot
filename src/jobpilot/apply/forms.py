@@ -154,7 +154,7 @@ def plan_from_questions(
         multi = is_multi_kind(kind)
 
         def push(field: FieldPlan, choice_options: list[str] = options) -> None:
-            field.required = required
+            field.required = field.required or required
             if choice_options and is_choice_kind(field.kind or "") and not field.options:
                 field.options = list(choice_options)
             fields.append(field)
@@ -165,16 +165,23 @@ def plan_from_questions(
         if sensitive_label(label) and "consent" in label.casefold() and not is_choice_kind(kind):
             push(FieldPlan(selector, label, kind, "skip", None, "consent"))
             continue
-        consent_words = ("privacy", "consent", "terms", "gdpr", "i agree")
+        consent_words = ("privacy", "consent", "terms", "gdpr", "i agree", "acknowledge", "sms", "whatsapp")
         if is_choice_kind(kind) and any(word in label.casefold() for word in consent_words):
+            from jobpilot.apply.mapping import consent_choice
+
+            picked = consent_choice(label, options) or "Yes"
             if required:
-                push(FieldPlan(selector, label, kind, "check", "Yes", "consent", label))
+                action = "select" if "select" in kind.casefold() else "check"
+                push(FieldPlan(selector, label, kind, action, picked, "consent", label, options=list(options)))
             else:
                 push(FieldPlan(selector, label, kind, "consent", None, "human", label))
             continue
         if "file" in kind:
             path = cover_path if "cover" in label.casefold() else resume_path
-            push(FieldPlan(selector, label, "file", "upload", path, "profile"))
+            field = FieldPlan(selector, label, "file", "upload", path, "profile")
+            if "cover" not in label.casefold() and ats == "greenhouse":
+                field.required = True
+            push(field)
             continue
         key = _profile_key(label)
         if key in {"resume", "cover"}:
@@ -358,8 +365,10 @@ def missing_core_fields(plan: ApplyPlan, *, trust_standard: bool = False) -> str
         if key:
             keys.add(key)
         value = (field.value or "").strip()
-        resume_like = key == "resume" or field.kind == "file" or field.action == "upload"
-        if resume_like and value and not value.casefold().endswith(".md"):
+        resume_like = key == "resume" or (
+            field.kind == "file" and "cover" not in (field.label or "").casefold()
+        ) or field.action == "upload"
+        if resume_like and field.action == "upload" and value and not value.casefold().endswith(".md"):
             has_resume = True
     missing: list[str] = []
     if not ({"first_name", "full_name"} & keys):

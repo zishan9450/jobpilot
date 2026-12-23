@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<body>
+<form id="application">
+  <label for="first_name">First Name</label>
+  <input id="first_name" type="text" aria-required="true">
+  <label for="last_name">Last Name</label>
+  <input id="last_name" type="text" aria-required="true">
+  <label for="email">Email</label>
+  <input id="email" type="email" aria-required="true">
+  <label for="phone">Phone</label>
+  <input id="phone" type="tel" aria-required="true">
+  <div role="group" aria-labelledby="upload-label-resume" aria-required="false" class="file-upload">
+    <div id="upload-label-resume" class="label upload-label">Resume/CV</div>
+    <label class="visually-hidden" for="resume">Attach</label>
+    <input id="resume" class="visually-hidden" type="file" accept=".pdf,.doc,.docx">
+  </div>
+  <div role="group" aria-labelledby="upload-label-cover_letter" aria-required="false" class="file-upload">
+    <div id="upload-label-cover_letter" class="label upload-label">Cover Letter</div>
+    <label class="visually-hidden" for="cover_letter">Attach</label>
+    <input id="cover_letter" class="visually-hidden" type="file">
+  </div>
+  <label id="question_privacy-label" for="question_privacy">By submitting my application, I acknowledge that I have read and understand the Job Applicant Privacy Notice</label>
+  <input id="question_privacy" class="select__input" type="text" role="combobox" aria-labelledby="question_privacy-label" aria-required="true" aria-haspopup="true">
+  <label id="question_sms-label" for="question_sms">By selecting YES, I consent to receive recruiting SMS messages from Vercel at the phone number provided above.</label>
+  <input id="question_sms" class="select__input" type="text" role="combobox" aria-labelledby="question_sms-label" aria-required="true" aria-haspopup="true">
+  <button type="submit">Submit application</button>
+</form>
+</body>
+</html>
