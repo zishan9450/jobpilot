@@ -1,12 +1,18 @@
 import { redirect } from "next/navigation";
 import { ExtensionSetup, type TokenRow } from "@/components/extension-setup";
 import { QuickFinishQueue } from "@/components/quick-finish-queue";
+import { chromeWebStoreUrl } from "@/lib/extension-bridge";
 import type { QuickFinishQueue as QueuePayload } from "@/lib/quick-finish";
 import { withUser } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
-export default async function QuickFinishPage() {
+export default async function QuickFinishPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ connect?: string }>;
+}) {
+  const params = await searchParams;
   const { result } = await withUser((supabase) =>
     Promise.all([
       supabase.from("profiles").select("onboarding_step").single(),
@@ -32,7 +38,11 @@ export default async function QuickFinishPage() {
           {payload.counts.captcha} CAPTCHA held · {payload.counts.ready} ready · {payload.counts.unconfirmed} unconfirmed
         </p>
       </div>
-      <ExtensionSetup initialTokens={(tokens.data ?? []) as TokenRow[]} />
+      <ExtensionSetup
+        initialTokens={(tokens.data ?? []) as TokenRow[]}
+        connectHint={params.connect === "1"}
+        storeUrl={chromeWebStoreUrl()}
+      />
       {queue.error ? <p className="text-sm text-[#E53935]">{queue.error.message}</p> : <QuickFinishQueue items={payload.items ?? []} />}
     </div>
   );

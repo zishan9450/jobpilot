@@ -116,7 +116,7 @@ npm --prefix apps/web run typecheck
 npm --prefix apps/web test
 ```
 
-After merging Quick-Finish, apply `supabase/migrations/20261223140000_quick_finish_extension.sql`. Then open `/quick-finish`, generate an extension token, and load the unpacked `extension/` folder in Chrome.
+After merging Quick-Finish, apply `supabase/migrations/20261223140000_quick_finish_extension.sql`. Then open `/quick-finish`, load the unpacked `extension/` folder in Chrome, and click **Connect Extension**. Manual token copy is only under Advanced. Package a store zip with `bash scripts/pack-extension.sh`.
 
 ## Production
 
@@ -145,6 +145,7 @@ Confirm RLS is on: Database → tables, or `select relname, relrowsecurity from 
   - `NEXT_PUBLIC_SUPABASE_URL`
   - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
   - `WORKER_URL` (the public or private URL of the worker; if the worker is private, the Vercel project needs network access to it, or skip BYO keys until it is reachable)
+  - `NEXT_PUBLIC_CHROME_WEB_STORE_URL` (optional until the Quick-Finish listing is public)
 
 Do not set `DATABASE_URL` or the service role key on Vercel.
 

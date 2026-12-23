@@ -25,6 +25,18 @@ header {
   color: #6b7280;
   font-weight: 500;
 }
+.lead,
+.fineprint {
+  margin: 0 0 10px;
+  color: #4b5563;
+}
+.fineprint {
+  margin: 10px 0 0;
+  font-size: 12px;
+}
+.fineprint a {
+  color: #2338a0;
+}
 label {
   display: block;
   margin-bottom: 8px;
@@ -51,6 +63,20 @@ button.ghost {
   background: #fff;
   color: #2338a0;
   border: 1px solid #e5e7eb;
+}
+button.linkish {
+  background: transparent;
+  color: #2338a0;
+  padding: 0;
+  border-radius: 0;
+}
+#connect,
+#allowLocal,
+#save,
+#disconnect,
+#autofillTab {
+  width: 100%;
+  margin-bottom: 8px;
 }
 .row {
   display: flex;
@@ -89,4 +115,5 @@ li .actions {
 }
 .error {
   color: #e53935;
+  margin: 0 14px 8px;
 }
