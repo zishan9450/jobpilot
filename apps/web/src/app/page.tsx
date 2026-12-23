@@ -39,6 +39,11 @@ export default function HomePage() {
           </li>
         </ul>
       </main>
+      <footer className="mx-auto max-w-5xl px-6 pb-10 text-sm text-[#6B7280]">
+        <Link href="/privacy" className="font-medium text-[#2338A0]">
+          Privacy
+        </Link>
+      </footer>
     </div>
   );
 }

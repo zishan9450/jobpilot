@@ -79,6 +79,7 @@ Live submit stays off until you do this. Do not point the mock script at a real 
 5. Optional: set `MONTHLY_TOKEN_CAP` on the worker. Unset keeps `quota_limits.monthly_token_cap` (default 200000). A key saved in Settings is encrypted and its usage does not spend that cap.
 6. In Settings, turn on auto-submit and set these exact values: `auto_submit_min_label=partial`, `auto_submit_min_score=0.55`, `daily_application_cap=20`. Leave the timezone as `Asia/Kolkata` (09:00–21:00 pacing). **Submit all eligible** on the dashboard uses the same gates without requiring the auto-submit toggle. Approve + SUBMIT still sends one application you already approved.
 7. Captcha, login, an unsupported ATS, and a form missing name, email, or a PDF resume stay on `needs_you` and are not sent. CAPTCHA holds stay in Quick-Finish until you finish them in Chrome. Other holds can be re-evaluated up to 3 times.
+8. Load the unpacked `extension/` folder or install the Chrome Web Store build, open `/quick-finish`, and click **Connect Extension**. The public privacy policy is `/privacy`.
 
 ## How it fits together
 

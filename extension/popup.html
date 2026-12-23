@@ -10,25 +10,38 @@
       <strong>JOBPILOT</strong>
       <span id="status">Checking…</span>
     </header>
-    <section>
-      <label>
-        App URL
-        <input id="appUrl" type="url" />
-      </label>
-      <label>
-        Extension token
-        <input id="token" type="password" autocomplete="off" />
-      </label>
-      <button id="save" type="button">Save settings</button>
+    <section id="connectPanel">
+      <p class="lead">Connect this Chrome profile to your JobPilot account. No token copy-paste required.</p>
+      <button id="connect" type="button">Connect with JobPilot</button>
+      <button id="allowLocal" type="button" class="ghost" hidden>Allow localhost access</button>
     </section>
-    <section>
+    <section id="queuePanel" hidden>
       <div class="row">
         <h1>Queue <span id="count">0</span></h1>
         <button id="refresh" type="button" class="ghost">Refresh</button>
       </div>
-      <p id="error" class="error" hidden></p>
       <ul id="list"></ul>
       <button id="autofillTab" type="button">Autofill Current Tab</button>
+    </section>
+    <p id="error" class="error" hidden></p>
+    <section>
+      <button id="advancedToggle" type="button" class="linkish">Advanced settings</button>
+      <div id="advanced" hidden>
+        <label>
+          App URL
+          <input id="appUrl" type="url" />
+        </label>
+        <label>
+          Extension token
+          <input id="token" type="password" autocomplete="off" />
+        </label>
+        <button id="save" type="button">Save settings</button>
+        <button id="disconnect" type="button" class="ghost">Disconnect</button>
+      </div>
+      <p class="fineprint">
+        JobPilot fills the form and stops. You clear CAPTCHAs and click Submit.
+        <a id="privacy" href="https://jobpilot-six-indol.vercel.app/privacy" target="_blank" rel="noreferrer">Privacy</a>
+      </p>
     </section>
     <script src="popup.js"></script>
   </body>

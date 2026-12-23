@@ -1,4 +1,7 @@
 (() => {
+  if (globalThis.__jobpilotQuickFinishLoaded) return;
+  globalThis.__jobpilotQuickFinishLoaded = true;
+
   const HASH_PREFIX = "jobpilot_app=";
   let currentId = "";
   let payload = null;
@@ -306,6 +309,10 @@
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type === "ping") {
+      sendResponse({ ok: true });
+      return undefined;
+    }
     if (message?.type === "autofill" && message.id) {
       runFill(message.id).then(() => sendResponse({ ok: true }));
       return true;

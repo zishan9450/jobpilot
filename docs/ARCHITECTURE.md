@@ -58,6 +58,7 @@ Next.js App Router, TypeScript, Tailwind, and a small shadcn-style component set
 | `/questions` | Questions the bank could not answer |
 | `/settings` | Caps, auto-apply, bring-your-own key, account deletion |
 | `/quick-finish` | CAPTCHA-held and ready applications for Quick-Finish |
+| `/privacy` | Public privacy policy for the site and Chrome extension |
 | `/api/extension/profile` | Read-only autofill payload for the Chrome extension |
 | `/api/extension/queue` | Quick-Finish queue for the web app and the extension |
 | `/api/extension/applications/[id]/payload` | Autofill fields, standing answers, and resume metadata |
