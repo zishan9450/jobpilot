@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "JobPilot Quick-Finish",
+  "version": "1.0.0",
+  "description": "Autofill JobPilot applications in your own Chrome. You still clear CAPTCHAs and click Submit.",
+  "permissions": ["storage", "activeTab", "tabs"],
+  "host_permissions": [
+    "https://jobpilot-six-indol.vercel.app/*",
+    "http://localhost:3000/*",
+    "https://jobs.ashbyhq.com/*",
+    "https://boards.greenhouse.io/*",
+    "https://job-boards.greenhouse.io/*",
+    "https://job-boards.eu.greenhouse.io/*",
+    "https://jobs.lever.co/*",
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "JobPilot Quick-Finish"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*/*", "http://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

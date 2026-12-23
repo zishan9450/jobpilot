@@ -116,6 +116,8 @@ npm --prefix apps/web run typecheck
 npm --prefix apps/web test
 ```
 
+After merging Quick-Finish, apply `supabase/migrations/20261223140000_quick_finish_extension.sql`. Then open `/quick-finish`, generate an extension token, and load the unpacked `extension/` folder in Chrome.
+
 ## Production
 
 ### 1. Supabase

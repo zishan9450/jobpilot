@@ -76,6 +76,7 @@ from jobpilot.worker.extract import extract_facts, text_from_pdf
 from jobpilot.worker.log import log_event
 from jobpilot.worker.notify import build_notifier
 from jobpilot.worker.paths import quote_storage_path, safe_resume_path
+from jobpilot.worker.reeval import captcha_hold
 from jobpilot.worker.safehttp import UnsafeURL, is_public_http_url, public_get
 from jobpilot.worker.settings import WorkerSettings, platform_token_cap
 from jobpilot.worker.store import Store
@@ -1123,6 +1124,8 @@ def _maybe_auto_apply(store: Store, user_id: str, application_id: str, settings:
         "withdrawn",
     }:
         return
+    if captcha_hold(application):
+        return
     copilot = _bound_copilot(store, user_id, application=application)
     manual_review = copilot is not None and copilot.apply_mode != "full_auto"
     if (flags.get("auto_apply") or manual_review) and not flags.get("pause_all"):
@@ -1272,6 +1275,10 @@ def submit_eligible(store: Store, user_id: str, settings: WorkerSettings) -> dic
     submitted = 0
     held = 0
     for row in store.open_applications(user_id):
+        application = store.get_application(user_id, str(row["id"]))
+        if captcha_hold(application):
+            held += 1
+            continue
         result = run_apply(store, user_id, str(row["id"]), settings, mode="submit", source="bulk")
         if result.get("status") == "submitted":
             submitted += 1
@@ -1308,6 +1315,8 @@ def run_apply(
         raise RuntimeError("application not found for this user")
     if application["status"] in {"submitted", "submit_unconfirmed"}:
         return {"status": application["status"], "skipped": True}
+    if source in {"auto", "bulk"} and captcha_hold(application):
+        return {"status": application["status"], "skipped": True, "detail": "captcha"}
     profile = store.load_profile(user_id)
     if profile is None:
         raise RuntimeError("locked profile missing")

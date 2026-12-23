@@ -689,6 +689,18 @@ class Store:
         rows = self.open_applications(user_id)
         queued = 0
         for row in rows:
+            held = self.conn.execute(
+                """
+                select coalesce(review->>'hold_reason', notes, '') as hold,
+                       coalesce(review->>'human_challenge', '') as challenge
+                from applications
+                where user_id = %s and id = %s
+                """,
+                (user_id, row["id"]),
+            ).fetchone()
+            blob = f"{(held or {}).get('hold', '')} {(held or {}).get('challenge', '')}".casefold()
+            if "captcha" in blob:
+                continue
             application_id = str(row["id"])
             key = f"evaluate:{application_id}"
             self.conn.execute(

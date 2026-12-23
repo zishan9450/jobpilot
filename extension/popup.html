@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>JobPilot Quick-Finish</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <strong>JOBPILOT</strong>
+      <span id="status">Checking…</span>
+    </header>
+    <section>
+      <label>
+        App URL
+        <input id="appUrl" type="url" />
+      </label>
+      <label>
+        Extension token
+        <input id="token" type="password" autocomplete="off" />
+      </label>
+      <button id="save" type="button">Save settings</button>
+    </section>
+    <section>
+      <div class="row">
+        <h1>Queue <span id="count">0</span></h1>
+        <button id="refresh" type="button" class="ghost">Refresh</button>
+      </div>
+      <p id="error" class="error" hidden></p>
+      <ul id="list"></ul>
+      <button id="autofillTab" type="button">Autofill Current Tab</button>
+    </section>
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -1,10 +1,23 @@
 import type { ReactNode } from "react";
 import { AppShell } from "@/components/app-shell";
-import { supabaseConfigured } from "@/lib/supabase/server";
+import { createClient, supabaseConfigured } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
-export default function AuthenticatedLayout({ children }: { children: ReactNode }) {
+async function captchaCount() {
+  try {
+    const supabase = await createClient();
+    const { data: auth } = await supabase.auth.getUser();
+    if (!auth.user) return 0;
+    const { data } = await supabase.rpc("extension_queue");
+    const counts = (data as { counts?: { captcha?: number } } | null)?.counts;
+    return counts?.captcha ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
+export default async function AuthenticatedLayout({ children }: { children: ReactNode }) {
   if (!supabaseConfigured()) {
     return (
       <div className="mx-auto max-w-lg px-6 py-20">
@@ -15,5 +28,5 @@ export default function AuthenticatedLayout({ children }: { children: ReactNode 
       </div>
     );
   }
-  return <AppShell>{children}</AppShell>;
+  return <AppShell captchaCount={await captchaCount()}>{children}</AppShell>;
 }
